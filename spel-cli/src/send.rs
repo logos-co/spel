@@ -983,9 +983,14 @@ async fn send_private(
             Ok((hash, _)) => break hash,
             Err(error) => error,
         };
-        let reached = (!flags.no_auto_actors && inferred < MAX_INFERRED)
+        let reached = (!flags.no_auto_actors)
             .then(|| crate::private::undeclared_actor(&error))
             .flatten();
+        if let Some(actor) = reached.filter(|_| inferred >= MAX_INFERRED) {
+            // Past the cap: show what was added and what's next, and let the caller decide.
+            eprintln!("{}", cap_report(&prepared.list, actor, flags, &names));
+            process::exit(EXIT_NO_CHANGE);
+        }
         let Some(actor) = reached else {
             if let Some(reason) = crate::private::refusal(&error) {
                 eprintln!("⚠️  Refused in simulation, so not sent: {reason}");
@@ -1030,7 +1035,7 @@ async fn send_private(
                     actor_name(&names, account, program),
                     names.account_name(account),
                     holder.reason,
-                    explicit_command(&declared, flags, &names)
+                    explicit_command(&declared, flags, &names, false)
                 );
                 process::exit(EXIT_NO_CHANGE);
             },
@@ -1061,7 +1066,7 @@ async fn send_private(
     if inferred > 0 {
         eprintln!(
             "The same call, declared: {}",
-            explicit_command(&prepared.list, flags, &names)
+            explicit_command(&prepared.list, flags, &names, false)
         );
     }
     if reverted {
@@ -1138,8 +1143,35 @@ fn reached_actor(
     }
 }
 
-/// `spel send` with every actor of `list` (root first) declared and nothing inferred.
-fn explicit_command(list: &[Planned], flags: &SendFlags, names: &Names<'_>) -> String {
+/// Why a private send stopped at [`MAX_INFERRED`] inferred actors: those added, `next` (the one
+/// past the cap), and the command that declares them all and still infers.
+fn cap_report(list: &[Planned], next: Actor, flags: &SendFlags, names: &Names<'_>) -> String {
+    let (account, program) = (next.account_id, next.program_account_id);
+    let mut declared = list.to_vec();
+    declared.push(
+        reached_actor(&declared, account, program, names).unwrap_or_else(|holder| Planned {
+            program,
+            reason: "--actor".into(),
+            ..holder
+        }),
+    );
+    let added = list
+        .iter()
+        .filter(|p| p.reason == "reached in simulation")
+        .map(|p| format!("\n   + {}", actor_name(names, p.account, p.program)))
+        .collect::<String>();
+    format!(
+        "⚠️  Not sent: the call reaches more than {MAX_INFERRED} undeclared actors, the most spel \
+         adds by itself. Added:{added}\n   next: {}\nIf these are expected, declare them; spel \
+         infers any further ones from there:\n   {}",
+        actor_name(names, account, program),
+        explicit_command(&declared, flags, names, true)
+    )
+}
+
+/// `spel send` with every actor of `list` (root first) declared, and nothing more inferred unless
+/// `infer`.
+fn explicit_command(list: &[Planned], flags: &SendFlags, names: &Names<'_>, infer: bool) -> String {
     let actor = |p: &Planned| {
         let account = if p.private {
             format!("Private/{}", p.account)
@@ -1160,7 +1192,10 @@ fn explicit_command(list: &[Planned], flags: &SendFlags, names: &Names<'_>) -> S
     words.extend(flags.signers.iter().map(|s| format!("--signer {s}")));
     words.extend(flags.seals.iter().map(|s| format!("--seal {s}")));
     words.extend(flags.recovers.iter().map(|s| format!("--recover {s}")));
-    words.push("--no-auto-actors --".to_owned());
+    if !infer {
+        words.push("--no-auto-actors".to_owned());
+    }
+    words.push("--".to_owned());
     words.push(flags.message.clone());
     words.extend(flags.message_args.iter().cloned());
     words.join(" ")
@@ -1507,5 +1542,61 @@ mod tests {
         };
         assert_eq!(signer.authority(), ", signs");
         assert_eq!(planned(a, p, "root").authority(), "");
+    }
+
+    /// The access list after `count` actors reached in simulation, as the inference loop builds
+    /// it, with alice signing the root.
+    fn inferred(count: u8, names: &Names<'_>) -> Vec<Planned> {
+        let (alice, payroll) = (id(1), id(9));
+        let mut list = vec![Planned {
+            signs: true,
+            authorizes: true,
+            ..planned(alice, payroll, "root")
+        }];
+        for byte in 0..count {
+            let reached = reached_actor(&list, id(10 + byte), payroll, names).unwrap();
+            list.push(reached);
+        }
+        list
+    }
+
+    fn cap_flags() -> SendFlags {
+        parse_send_args(&args(
+            "--root alice@payroll --signer alice -- pay-all --period 1",
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn past_the_cap_send_lists_what_it_added_and_the_next_actor() {
+        let names = no_wallet();
+        let list = inferred(MAX_INFERRED as u8, &names);
+        let next = Actor::new(id(30), id(9));
+        let report = cap_report(&list, next, &cap_flags(), &names);
+
+        assert!(report.contains(&format!("more than {MAX_INFERRED} undeclared actors")));
+        for p in &list[1..] {
+            assert!(report.contains(&format!("+ ({}, {})", p.account, p.program)));
+        }
+        assert!(report.contains(&format!("next: ({}, {})", id(30), id(9))));
+
+        let command = report.lines().last().unwrap();
+        assert_eq!(command.matches("--actor ").count(), MAX_INFERRED + 1);
+        assert!(command.contains(&format!("--actor {}@{}", id(30), id(9))));
+        assert!(command.contains("--signer alice"));
+        // Declared actors don't count towards the cap, so the command keeps inferring.
+        assert!(!command.contains("--no-auto-actors"));
+        assert!(command.ends_with("-- pay-all --period 1"));
+    }
+
+    #[test]
+    fn past_the_cap_an_actor_of_the_signer_is_declared_under_its_signature() {
+        let names = no_wallet();
+        let list = inferred(MAX_INFERRED as u8, &names);
+        let (alice, native) = (id(1), id(7));
+        let report = cap_report(&list, Actor::new(alice, native), &cap_flags(), &names);
+        let command = report.lines().last().unwrap();
+        assert!(command.contains(&format!("--actor {alice}@{native}")));
+        assert!(command.contains("--signer alice"));
     }
 }
