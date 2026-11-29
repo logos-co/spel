@@ -47,12 +47,16 @@ jobs:
         with:
           prefix-key: "smoke"
 
-      - name: LEZ tag spel links
+      - name: LEZ version spel links
         id: lez
+        # A tag on release branches; a rev on the LEZ-bump PRs, which rewrite every pin to one.
         run: |
-          TAG=$(grep -m1 '^lee = ' spel-cli/Cargo.toml | grep -oE 'tag = "[^"]*"' | cut -d'"' -f2)
-          [ -n "$TAG" ] || { echo "no LEZ tag in spel-cli/Cargo.toml"; exit 1; }
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          PIN=$(grep -m1 '^lee = ' spel-cli/Cargo.toml | grep -oE '(tag|rev) = "[^"]*"')
+          KIND=${PIN%% *}
+          REF=$(echo "$PIN" | cut -d'"' -f2)
+          [ -n "$REF" ] || { echo "no LEZ tag or rev on the lee line of spel-cli/Cargo.toml"; exit 1; }
+          echo "kind=$KIND" >> "$GITHUB_OUTPUT"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
 
       - name: Install risc0 toolchain
         env:
@@ -73,7 +77,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Clone LEZ
-        run: git clone --depth 1 --branch ${{ steps.lez.outputs.tag }} https://github.com/logos-blockchain/logos-execution-zone.git /tmp/lez
+        # By name, so a tag and a commit both work (`clone --branch` takes no commit).
+        run: |
+          git init -q /tmp/lez
+          git -C /tmp/lez fetch -q --depth 1 https://github.com/logos-blockchain/logos-execution-zone.git "${{ steps.lez.outputs.ref }}"
+          git -C /tmp/lez checkout -q FETCH_HEAD
 
       - name: Cache the sequencer and wallet
         id: lez-bins
@@ -82,7 +90,7 @@ jobs:
           path: |
             /tmp/lez/target/release/sequencer_service
             /tmp/lez/target/release/wallet
-          key: lez-bins-${{ steps.lez.outputs.tag }}
+          key: lez-bins-${{ steps.lez.outputs.ref }}
 
       - name: Build the sequencer and wallet
         if: steps.lez-bins.outputs.cache-hit != 'true'
@@ -93,21 +101,26 @@ jobs:
           # Keep the two binaries, free the rest of LEZ's target for spel's build.
           find target/release -mindepth 1 -maxdepth 1 ! -name sequencer_service ! -name wallet -exec rm -rf {} +
 
+      # The scaffolded projects pin the LEZ spel links, not the tag `spel init` was built with:
+      # on a bump PR they differ.
       - name: Run the smoke test
         env:
           LEZ_DIR: /tmp/lez
+          SPEL_INIT_ARGS: --spel-path ${{ github.workspace }} --lez-${{ steps.lez.outputs.kind }} ${{ steps.lez.outputs.ref }}
         run: scripts/smoke-test.sh /tmp/spel-smoke
 
       - name: Run the multisig e2e
         env:
           LEZ_DIR: /tmp/lez
           SPEL_BIN: target/release/spel
+          SPEL_INIT_ARGS: --spel-path ${{ github.workspace }} --lez-${{ steps.lez.outputs.kind }} ${{ steps.lez.outputs.ref }}
         run: scripts/multisig-e2e-test.sh /tmp/spel-multisig
 
       - name: Run the payroll e2e (private calls)
         env:
           LEZ_DIR: /tmp/lez
           SPEL_BIN: target/release/spel
+          SPEL_INIT_ARGS: --spel-path ${{ github.workspace }} --lez-${{ steps.lez.outputs.kind }} ${{ steps.lez.outputs.ref }}
         run: scripts/payroll-e2e-test.sh /tmp/spel-payroll
 
       - name: Upload logs
