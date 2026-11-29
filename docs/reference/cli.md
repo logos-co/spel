@@ -827,14 +827,14 @@ hash on stdout; a revert exits `2`.
 
 | IDL type | CLI value |
 | --- | --- |
-| `u8`, `u32`, `u64`, `u128`, `i8` … `i128` | decimal (`u16` isn't supported) |
+| `u8` … `u128`, `i8` … `i128` | decimal |
 | `bool` | `true` / `false` (also `1`/`0`, `yes`/`no`; a bare flag means `true`) |
 | `string` | as is |
 | `account_id` | base58 or hex, optionally `Public/`/`Private/`; in `send` also a wallet label or `keys:<FILE>` |
 | `program_id` | eight comma-separated `u32`s, 64 hex characters, or base58 |
 | `[u8; N]` | 2N hex characters (optionally `0x`), or a string of at most N bytes (right-padded) |
 | `[u32; N]` | N comma-separated `u32`s |
-| `Vec<u8>`, `Vec<u32>`, `Vec<u64>`, `Vec<u128>`, `Vec<bool>` | comma-separated: `1,2,3` |
+| `Vec<u8>` … `Vec<u128>`, `Vec<i8>` … `Vec<i128>`, `Vec<bool>` | comma-separated: `1,2,3`; every element must parse |
 | `Vec<[u8; 32]>`, `Vec<account_id>` | comma-separated base58 or hex ids (in `send`, `Vec<account_id>` also labels and `keys:<FILE>`) |
 | `Vec<[u8; N]>` | comma-separated, 2N hex characters each |
 | `Vec<string>` | repeat the flag: `--tag a --tag b` |

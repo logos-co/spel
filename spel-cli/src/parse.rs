@@ -8,6 +8,7 @@ use spel_framework_core::idl::{IdlField, IdlType, IdlTypeDef};
 pub enum ParsedValue {
     Bool(bool),
     U8(u8),
+    U16(u16),
     U32(u32),
     U64(u64),
     U128(u128),
@@ -38,6 +39,7 @@ impl std::fmt::Display for ParsedValue {
         match self {
             ParsedValue::Bool(v) => write!(f, "{}", v),
             ParsedValue::U8(v) => write!(f, "{}", v),
+            ParsedValue::U16(v) => write!(f, "{}", v),
             ParsedValue::U32(v) => write!(f, "{}", v),
             ParsedValue::U64(v) => write!(f, "{}", v),
             ParsedValue::U128(v) => write!(f, "{}", v),
@@ -217,6 +219,10 @@ fn parse_primitive(raw: &str, prim: &str) -> Result<ParsedValue, String> {
             .parse::<u8>()
             .map(ParsedValue::U8)
             .map_err(|e| format!("Invalid u8 '{}': {}", raw, e)),
+        "u16" => raw
+            .parse::<u16>()
+            .map(ParsedValue::U16)
+            .map_err(|e| format!("Invalid u16 '{}': {}", raw, e)),
         "u32" => raw
             .parse::<u32>()
             .map(ParsedValue::U32)
@@ -431,29 +437,33 @@ fn parse_vec(raw: &str, elem_type: &IdlType) -> Result<ParsedValue, String> {
             },
             _ => Ok(ParsedValue::Raw(raw.to_string())),
         },
-        // Vec<u8> — comma-separated decimal values
+        // Vec<u8> / Vec<u32> — comma-separated decimal values. A bad element is an error naming
+        // it, not a fallback that the serializer would refuse or (for u32) skip.
         IdlType::Primitive(p) if p == "u8" => {
-            let bytes: Result<Vec<u8>, _> =
-                raw.split(',').map(|s| s.trim().parse::<u8>()).collect();
-            match bytes {
-                Ok(b) => Ok(ParsedValue::ByteArray(b)),
-                Err(_) => Ok(ParsedValue::Raw(raw.to_string())),
-            }
+            csv_elements(raw, p, |part| part.parse::<u8>()).map(ParsedValue::ByteArray)
         },
-        // Vec<u32> — comma-separated decimal values
         IdlType::Primitive(p) if p == "u32" => {
-            let vals: Result<Vec<u32>, _> =
-                raw.split(',').map(|s| s.trim().parse::<u32>()).collect();
-            match vals {
-                Ok(v) => Ok(ParsedValue::U32Array(v)),
-                Err(_) => Ok(ParsedValue::Raw(raw.to_string())),
-            }
+            csv_elements(raw, p, |part| part.parse::<u32>()).map(ParsedValue::U32Array)
         },
-        // Vec<u64> / Vec<u128> / Vec<bool> — comma-separated values, parsed element by
-        // element with the primitive parser. An empty (or whitespace-only) string is an
-        // empty list; an empty element inside a non-empty list (`"1,,2"`, `","`) is an
-        // error rather than being silently dropped.
-        IdlType::Primitive(p) if p == "u64" || p == "u128" || p == "bool" || p == "account_id" => {
+        // Vec of the other integers, bool and account_id — comma-separated values, parsed
+        // element by element with the primitive parser. An empty (or whitespace-only) string is
+        // an empty list; an empty element inside a non-empty list (`"1,,2"`, `","`) is an error
+        // rather than being silently dropped.
+        IdlType::Primitive(p)
+            if matches!(
+                p.as_str(),
+                "u16"
+                    | "u64"
+                    | "u128"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "bool"
+                    | "account_id"
+            ) =>
+        {
             if raw.trim().is_empty() {
                 return Ok(ParsedValue::Seq(Vec::new()));
             }
@@ -470,6 +480,29 @@ fn parse_vec(raw: &str, elem_type: &IdlType) -> Result<ParsedValue, String> {
         },
         _ => Ok(ParsedValue::Raw(raw.to_string())),
     }
+}
+
+/// The comma-separated elements of `raw`, each parsed with `parse`. An empty (or
+/// whitespace-only) string is an empty list; an empty or invalid element is an error naming its
+/// position.
+fn csv_elements<T, E: std::fmt::Display>(
+    raw: &str,
+    elem: &str,
+    parse: impl Fn(&str) -> Result<T, E>,
+) -> Result<Vec<T>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    raw.split(',')
+        .map(str::trim)
+        .enumerate()
+        .map(|(i, part)| {
+            if part.is_empty() {
+                return Err(format!("Element [{i}]: empty element in Vec<{elem}>"));
+            }
+            parse(part).map_err(|e| format!("Element [{i}]: invalid {elem} '{part}': {e}"))
+        })
+        .collect()
 }
 
 /// Build a `ParsedValue::StringVec` from one or more repeated `--flag <value>`
@@ -612,6 +645,49 @@ mod tests {
         IdlType::Vec {
             vec: Box::new(IdlType::Primitive(prim.to_string())),
         }
+    }
+
+    #[test]
+    fn a_u16_parses() {
+        let parsed = parse_value("65535", &IdlType::Primitive("u16".into()), &[]).unwrap();
+        assert!(matches!(parsed, ParsedValue::U16(u16::MAX)));
+        assert!(parse_value("65536", &IdlType::Primitive("u16".into()), &[]).is_err());
+    }
+
+    #[test]
+    fn vecs_of_every_integer_parse_element_by_element() {
+        for prim in ["u16", "i8", "i16", "i32", "i64", "i128"] {
+            match parse_value("1, 0,2", &vec_of(prim), &[]) {
+                Ok(ParsedValue::Seq(items)) => assert_eq!(items.len(), 3, "{prim}"),
+                other => panic!("Vec<{prim}>: {other:?}"),
+            }
+        }
+        assert!(parse_value("1,-1", &vec_of("i8"), &[]).is_ok());
+    }
+
+    #[test]
+    fn a_bad_element_in_a_vec_of_u8_or_u32_is_named() {
+        for prim in ["u8", "u32"] {
+            let error = parse_value("1,x,3", &vec_of(prim), &[]).unwrap_err();
+            assert!(
+                error.contains("Element [1]") && error.contains("'x'"),
+                "{prim}: {error}"
+            );
+            let error = parse_value("1,,3", &vec_of(prim), &[]).unwrap_err();
+            assert!(error.contains("empty element"), "{prim}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_empty_vec_of_u8_or_u32_is_an_empty_list() {
+        assert!(matches!(
+            parse_value("", &vec_of("u8"), &[]),
+            Ok(ParsedValue::ByteArray(b)) if b.is_empty()
+        ));
+        assert!(matches!(
+            parse_value(" ", &vec_of("u32"), &[]),
+            Ok(ParsedValue::U32Array(v)) if v.is_empty()
+        ));
     }
 
     #[test]

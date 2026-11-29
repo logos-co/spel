@@ -191,3 +191,41 @@ fn a_global_option_after_the_message_still_works_when_no_field_has_its_name() {
     ]);
     assert!(out.status.success(), "{}", stderr(&out));
 }
+
+#[test]
+fn encode_takes_u16_and_signed_vec_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ints.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "version": "2",
+            "name": "ints",
+            "messages": [{"name": "Set", "tag": 0, "fields": [
+                {"name": "port", "type": "u16"},
+                {"name": "deltas", "type": {"vec": "i64"}}
+            ]}],
+            "types": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let idl = path.to_string_lossy();
+    let out = spel(&[
+        "--idl", &idl, "encode", "set", "--port", "513", "--deltas", "-1,2",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let expected = format!(
+        "000102{}{}{}",
+        hex::encode(2u32.to_le_bytes()),
+        hex::encode((-1i64).to_le_bytes()),
+        hex::encode(2i64.to_le_bytes())
+    );
+    assert_eq!(stdout(&out), expected);
+    // A bad element is named, not dropped.
+    let out = spel(&[
+        "--idl", &idl, "encode", "set", "--port", "1", "--deltas", "1,x",
+    ]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("Element [1]"), "{}", stderr(&out));
+}

@@ -212,7 +212,9 @@ pub fn idl_type_display(ty: &IdlType) -> String {
 pub fn idl_type_hint(ty: &IdlType) -> String {
     match ty {
         IdlType::Primitive(s) => match s.as_str() {
-            "u8" | "u32" | "u64" | "u128" => "NUMBER".to_string(),
+            "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128" => {
+                "NUMBER".to_string()
+            },
             "program_id" => "u32,u32,...(×8)".to_string(),
             "bool" => "true|false".to_string(),
             _ => s.to_uppercase(),
