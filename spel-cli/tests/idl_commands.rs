@@ -229,3 +229,16 @@ fn encode_takes_u16_and_signed_vec_fields() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("Element [1]"), "{}", stderr(&out));
 }
+
+#[test]
+fn program_id_fails_on_a_file_that_isnt_a_program() {
+    let out = spel(&["program-id", &token_idl()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("failed to load as program"),
+        "{}",
+        stderr(&out)
+    );
+    let out = spel(&["program-id", "/nonexistent/program.bin"]);
+    assert_eq!(out.status.code(), Some(1));
+}

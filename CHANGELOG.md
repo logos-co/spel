@@ -104,6 +104,12 @@
 - `u16` message fields, and `Vec`s of `u16` or signed integers, couldn't be encoded (a "type
   mismatch"); they now are. A bad element in a `Vec<u8>` or `Vec<u32>` value is an error naming
   it: in a `Vec<u32>` it used to be skipped, encoding a shorter list than was given.
+- `spel program-id` exits `1` when a file can't be read or isn't a program binary (it exited
+  `0`). `spel program-info --verify NAME` verifies NAME instead of reading it as the binary.
+  A `[program]` spel.toml table is named by its IDL's `name` (it had no name, so `tx` showed a
+  raw id and the `--idl` check skipped it). `spel deploy` also drops a `# address = …`
+  placeholder on its table's last line. Decoding an enum with no variants is an error, not a
+  panic.
 - Without `--`, a message field named like a global option (`--data`, `--program`, `--idl`, …)
   after the message name was taken as that option: the field went missing, or, for `--program`,
   the call silently changed program. `send` and `encode` now stop and ask for the `--`.

@@ -119,11 +119,14 @@ fn decode_enum(
     idl: &SpelIdl,
 ) -> Result<Value, String> {
     let variant_idx = read_u8(cursor)? as usize;
-    if variant_idx >= variants.len() {
+    let Some(max) = variants.len().checked_sub(1) else {
         return Err(format!(
-            "enum variant index {} out of range (max {})",
-            variant_idx,
-            variants.len() - 1
+            "enum variant index {variant_idx}: the enum has no variants"
+        ));
+    };
+    if variant_idx > max {
+        return Err(format!(
+            "enum variant index {variant_idx} out of range (max {max})"
         ));
     }
     let variant = &variants[variant_idx];
@@ -268,4 +271,23 @@ fn account_id_encode(bytes: &[u8]) -> String {
 
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_enum_without_variants_is_an_error_not_a_panic() {
+        let idl = SpelIdl::from_json(
+            r#"{"version": "2", "name": "e", "messages": [],
+                "types": [{"name": "Empty", "kind": "enum", "variants": []}]}"#,
+        )
+        .unwrap();
+        let ty = IdlType::Defined {
+            defined: "Empty".into(),
+        };
+        let error = decode_value(&[0], &ty, &idl).unwrap_err();
+        assert!(error.contains("no variants"), "{error}");
+    }
 }

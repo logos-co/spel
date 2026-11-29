@@ -41,8 +41,9 @@ events  = "event"
 ```
 
 One `[programs.x]` (or an unnamed `[program]`, exclusive with `[programs]`) is selected
-automatically; with several, pass `--program <name>`. Only `[programs.<name>]` entries have a
-name for `--program`, `@NAME` and `inspect`'s IDL. `inspect ACCOUNT@<name>` loads that program's
+automatically; with several, pass `--program <name>`. Only `[programs.<name>]` names work with
+`--program` and load `inspect`'s IDL; a `[program]` table goes by its IDL's `name` in output and
+in `send`'s `ACCOUNT@NAME`. `inspect ACCOUNT@<name>` loads that program's
 IDL unless `--idl` is given; `send --root A@<name>` doesn't: the IDL comes from `--idl` or
 `--program` (or the one program).
 
@@ -198,8 +199,8 @@ spel --idl token.json                                      # help with the IDL's
 entry whose `binary` is that file (several: `--program` picks; none: nothing written). `upgrade`
 / `finalize`: the program is `--program` or the spel.toml program's `address`; refused before
 paying when it's immutable, this wallet lacks the header's key, or (`upgrade`) the binary is the
-deployed code. `program-info`: the program comes first (`program-info token --verify`; after
-`--verify` it's the binary); JSON: `address`, `name`, `image_id`, `immutable`, `segments`,
+deployed code. `program-info`: after `--verify` comes its binary, unless the argument names a
+program (a spel.toml name or address, not a file), so `--verify token` works; JSON: `address`, `name`, `image_id`, `immutable`, `segments`,
 `bytecode_bytes`, `upgradable_by_this_wallet`, `verify` {`binary`, `image_id`, `matches`}.
 PDA seeds (`pda`, `pda:`): `account:<label|id>`, 64 hex (`0x` optional), or a string ≤ 32 bytes;
 one seed is the seed, several are SHA-256'd together. `transfer`: `--to` also takes

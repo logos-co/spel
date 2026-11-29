@@ -80,7 +80,9 @@ idl     = "artifacts/nft-idl.json"
   IDL (an explicit `--idl` wins).
 - With exactly one `[programs.<name>]`, or a single unnamed `[program]` table, it is selected
   without `--program`. With several, pass `--program`.
-- `[program]` and `[programs]` are mutually exclusive.
+- `[program]` and `[programs]` are mutually exclusive. A `[program]` table has no name of its
+  own: it goes by its IDL's `name` in output (`send`, `tx`) and in `send`'s `ACCOUNT@NAME`;
+  `--program <name>` takes only `[programs.<name>]` names.
 - Each deployment gets a fresh address. `spel deploy` records it in the entry whose `binary` it
   deployed (see [`deploy`](#deploy)).
 
@@ -717,7 +719,9 @@ verify    ✅ guest/target/riscv32im-risc0-zkvm-elf/docker/counter.bin is the de
 ```
 
 `--verify` compares the deployed ImageID with a local binary's: `BINARY`, else `--binary`, else
-the `binary` of the `spel.toml` program at that address. It exits `2` when they differ: a stale
+the `binary` of the `spel.toml` program at that address. The argument after `--verify` is
+`BINARY` unless it names a program (a `spel.toml` name or an address, and no such file), so
+`program-info --verify counter` verifies `counter`. It exits `2` when they differ: a stale
 build, or one that hasn't been upgraded to yet. `--format json` prints the same as an object
 (`address`, `name`, `image_id`, `immutable`, `segments` with each one's `account` and `bytes`,
 `bytecode_bytes`, `upgradable_by_this_wallet`, and `verify` with `binary`, `image_id` and
@@ -739,7 +743,8 @@ program's address, which `spel deploy` prints.
 hex, and as 64 hex characters (the little-endian bytes of the words). `hex` prints only the
 64 hex characters, one line per binary. `json` prints an object per binary (an array of them
 for several) with `path`, `program_id_decimal`, `program_id_hex` and `image_id_hex`. A file
-that can't be read or isn't a program binary is reported on stderr and skipped.
+that can't be read or isn't a program binary is reported on stderr and skipped, and the command
+then exits `1` after printing the others.
 
 ---
 

@@ -97,8 +97,9 @@ header's key signs, so only the wallet that deployed it can, and not once it's i
 The address stays, but the ImageID is the new code's. A group private PDA derived afresh after
 an upgrade gets another address (registered ones keep working). Rebuild local binaries: a
 `--binary` or spel.toml `binary` that isn't the deployed code is skipped (with a warning), and
-the program is loaded from the chain. `spel program-info NAME --verify` checks a build; put the
-program before `--verify`, whose next argument is its binary.
+the program is loaded from the chain. `spel program-info NAME --verify` checks a build. The
+argument after `--verify` is its binary unless it names a program (a spel.toml name or an
+address that isn't a file): `--verify NAME` works too.
 
 ### Use the IDL of the program you address
 

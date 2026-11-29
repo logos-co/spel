@@ -322,7 +322,41 @@ fn set_address(
     if table.is_empty() {
         table.insert("address", toml_edit::value(address));
     }
-    Ok((doc.to_string(), None))
+    // A placeholder with no key after it in the table (its last line) isn't in any key's decor:
+    // it trails the table, in the next header's or the document's. Drop it from the text.
+    Ok((
+        drop_placeholders(&doc.to_string(), entry, is_placeholder),
+        None,
+    ))
+}
+
+/// `text` without the placeholder lines in `entry`'s table: from its header to the next one.
+fn drop_placeholders(text: &str, entry: &Entry, is_placeholder: impl Fn(&str) -> bool) -> String {
+    let wanted = match entry {
+        Entry::Single => "program".to_owned(),
+        Entry::Named(name) => format!("programs.{name}"),
+    };
+    // A header's path with its spacing and quotes removed: `[ programs."x" ]` → `programs.x`.
+    let header = |line: &str| {
+        let line = line.trim();
+        let inner = line.strip_prefix('[')?.split(']').next()?;
+        // An array of tables (`[[x]]`) also ends the section; it's never an entry.
+        Some(if line.starts_with("[[") {
+            String::new()
+        } else {
+            inner.replace([' ', '\t', '"', '\''], "")
+        })
+    };
+    let mut inside = false;
+    text.split_inclusive('\n')
+        .filter(|line| {
+            if let Some(path) = header(line) {
+                inside = path == wanted;
+                return true;
+            }
+            !(inside && is_placeholder(line))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -632,6 +666,21 @@ binary = "demo.bin"
             text,
             "[program]\naddress = \"Addr\"\nidl = \"p.json\"\nbinary = \"p.bin\"\n"
         );
+    }
+
+    #[test]
+    fn a_placeholder_on_the_tables_last_line_is_dropped() {
+        let text =
+            "[programs.a]\nidl = \"a.json\"\n# address = \"\"\n\n[programs.b]\n# address = \"\"\n";
+        let (text, _) = set_address(text, &Entry::Named("a".into()), "A").unwrap();
+        // a's placeholder is gone; b's, another table's, stays.
+        assert_eq!(
+            text,
+            "[programs.a]\naddress = \"A\"\nidl = \"a.json\"\n\n[programs.b]\n# address = \"\"\n"
+        );
+        let text = "[program]\nidl = \"p.json\"\n# address = \"\"\n";
+        let (text, _) = set_address(text, &Entry::Single, "P").unwrap();
+        assert_eq!(text, "[program]\naddress = \"P\"\nidl = \"p.json\"\n");
     }
 
     #[test]

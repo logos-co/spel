@@ -307,8 +307,14 @@ pub async fn run() {
                             eprintln!("   {}", program_info::USAGE);
                             process::exit(1);
                         },
-                        // The argument after --verify is its binary.
-                        s if verify && verify_binary.is_none() => {
+                        // The argument after --verify is its binary, unless it names the program
+                        // (a spel.toml name or an address, and no such file): `--verify NAME`
+                        // verifies NAME against its spel.toml binary.
+                        s if verify
+                            && verify_binary.is_none()
+                            && !(target.is_none()
+                                && verify_names_program(s, config.as_ref().map(|(_, c)| c))) =>
+                        {
                             verify_binary = Some(s.to_owned())
                         },
                         s if target.is_none() => target = Some(s.to_owned()),
@@ -361,14 +367,18 @@ pub async fn run() {
                         eprintln!("❌ program '{address}': {e}");
                         process::exit(1);
                     }));
-                let name = config_programs(config.as_ref().map(|(_, cfg)| cfg))
+                let name = config_programs(config.as_ref())
                     .into_iter()
                     .find(|(_, id)| *id == address)
                     .map(|(name, _)| name);
                 // An address with a spel.toml entry verifies against that entry's binary.
                 let binary = binary.or_else(|| {
                     let (path, cfg) = config.as_ref()?;
-                    let prog = cfg.resolve_program(Some(name.as_deref()?)).ok()?;
+                    // `[programs.NAME]`, or the `[program]` table, whose name is its IDL's.
+                    let prog = cfg
+                        .resolve_program(Some(name.as_deref()?))
+                        .ok()
+                        .or(cfg.program.as_ref())?;
                     let binary = prog.binary.as_ref()?;
                     Some(path.parent()?.join(binary).to_string_lossy().to_string())
                 });
@@ -410,7 +420,7 @@ pub async fn run() {
                     type_name: type_name.as_deref(),
                     data_hex: data_hex.as_deref(),
                     default_program: program_address.as_deref(),
-                    programs: config_programs(config.as_ref().map(|(_, cfg)| cfg)),
+                    programs: config_programs(config.as_ref()),
                 })
                 .await;
                 return;
@@ -487,7 +497,7 @@ pub async fn run() {
                 private_cmds::pda_command(
                     &remaining_args[2..],
                     &program,
-                    config_programs(config.as_ref().map(|(_, cfg)| cfg)),
+                    config_programs(config.as_ref()),
                 )
                 .await;
                 return;
@@ -538,7 +548,7 @@ pub async fn run() {
                 private_cmds::transfer_command(
                     &remaining_args[2..],
                     program_address.as_deref(),
-                    config_programs(config.as_ref().map(|(_, cfg)| cfg)),
+                    config_programs(config.as_ref()),
                 )
                 .await;
                 return;
@@ -587,7 +597,7 @@ pub async fn run() {
                     by_program: config_idls(config.as_ref()),
                     explicit: idl_explicit.then(|| load_idl(&idl_path)),
                 };
-                let programs = config_programs(config.as_ref().map(|(_, cfg)| cfg));
+                let programs = config_programs(config.as_ref());
                 tx::tx_command(hash, wait, json, &idls, programs).await;
                 return;
             },
@@ -616,7 +626,7 @@ pub async fn run() {
                     exchange::submit_command(rest, &mut wallet).await;
                     return;
                 }
-                let programs = config_programs(config.as_ref().map(|(_, cfg)| cfg));
+                let programs = config_programs(config.as_ref());
                 let idl = sign_idl(
                     rest,
                     config.as_ref(),
@@ -816,7 +826,7 @@ pub async fn run() {
             {
                 refuse_late_globals(&late_globals, &message);
             }
-            let programs = config_programs(config.as_ref().map(|(_, cfg)| cfg));
+            let programs = config_programs(config.as_ref());
             send::send_command(
                 &remaining_args[2..],
                 &idl,
@@ -914,24 +924,49 @@ fn record_deployment(
     }
 }
 
-/// `[programs.<name>] address = …` entries of spel.toml, for `NAME` in `ACCOUNT@NAME`.
-fn config_programs(config: Option<&SpelConfig>) -> Vec<(String, lee::AccountId)> {
-    let Some(programs) = config.and_then(|cfg| cfg.programs.as_ref()) else {
+/// Whether `arg`, after `program-info --verify`, names the program rather than the binary: a
+/// spel.toml program name or an address, and not an existing file.
+fn verify_names_program(arg: &str, config: Option<&SpelConfig>) -> bool {
+    !std::path::Path::new(arg).exists()
+        && (config.is_some_and(|cfg| cfg.has_program(arg)) || hex::decode_bytes_32(arg).is_ok())
+}
+
+/// spel.toml's programs with an address, by name, for `NAME` in `ACCOUNT@NAME` and for naming a
+/// program in output. A `[program]` table has no name of its own: it takes its IDL's `name`
+/// (what the IDL check compares), and is left out when it has no readable IDL.
+fn config_programs(
+    config: Option<&(std::path::PathBuf, SpelConfig)>,
+) -> Vec<(String, lee::AccountId)> {
+    let Some((path, cfg)) = config else {
         return Vec::new();
     };
-    programs
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let single = cfg
+        .program
         .iter()
+        .filter_map(|program| Some((single_program_name(dir, program)?, program)));
+    cfg.programs
+        .iter()
+        .flatten()
+        .map(|(name, program)| (name.clone(), program))
+        .chain(single)
         .filter_map(|(name, program)| {
             let address = program.address.as_deref()?;
             match hex::decode_bytes_32(address) {
-                Ok(bytes) => Some((name.clone(), lee::AccountId::new(bytes))),
+                Ok(bytes) => Some((name, lee::AccountId::new(bytes))),
                 Err(e) => {
-                    eprintln!("⚠️  spel.toml [programs.{name}] address '{address}': {e}");
+                    eprintln!("⚠️  spel.toml program {name} address '{address}': {e}");
                     None
                 },
             }
         })
         .collect()
+}
+
+/// A `[program]` table's name: its IDL's `name`.
+fn single_program_name(dir: &std::path::Path, program: &config::ProgramConfig) -> Option<String> {
+    let json = fs::read_to_string(dir.join(program.idl.as_ref()?)).ok()?;
+    SpelIdl::from_json(&json).ok().map(|idl| idl.name)
 }
 
 /// The IDL `spel sign` decodes a file's message with: the spel.toml program's whose address is
@@ -1214,6 +1249,48 @@ mod tests {
         assert_eq!(index("spel send --root a -- increment --data 1"), None);
         assert_eq!(index("spel inspect alice --data 00"), None);
         assert_eq!(index("spel send --root a"), None);
+    }
+
+    #[test]
+    fn after_verify_a_program_name_or_address_is_the_program() {
+        let config: SpelConfig = toml::from_str("[programs.counter]\nidl = \"c.json\"").unwrap();
+        assert!(verify_names_program("counter", Some(&config)));
+        assert!(verify_names_program(&"ab".repeat(32), None));
+        // Anything else is the binary to verify against.
+        assert!(!verify_names_program("counter.bin", Some(&config)));
+        assert!(!verify_names_program("counter", None));
+        // An existing file is the binary, even when its name is a program's.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("counter");
+        fs::write(&file, b"").unwrap();
+        assert!(!verify_names_program(file.to_str().unwrap(), Some(&config)));
+    }
+
+    #[test]
+    fn a_single_program_table_is_named_by_its_idl() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("counter.json"),
+            r#"{"version": "2", "name": "counter", "messages": [], "types": []}"#,
+        )
+        .unwrap();
+        let address = "ab".repeat(32);
+        let path = dir.path().join("spel.toml");
+        let config: SpelConfig = toml::from_str(&format!(
+            "[program]\naddress = \"{address}\"\nidl = \"counter.json\""
+        ))
+        .unwrap();
+        let programs = config_programs(Some(&(path.clone(), config)));
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].0, "counter");
+        assert_eq!(
+            programs[0].1.to_string(),
+            lee::AccountId::new([0xab; 32]).to_string()
+        );
+        // Without a readable IDL it has no name, so it isn't listed.
+        let config: SpelConfig =
+            toml::from_str(&format!("[program]\naddress = \"{address}\"")).unwrap();
+        assert!(config_programs(Some(&(path, config))).is_empty());
     }
 
     #[test]
