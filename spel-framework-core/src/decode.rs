@@ -1,7 +1,8 @@
 //! Generic Borsh decoder for IDL-described types.
 //!
-//! Used by `spel inspect` to decode an actor's state (and later events and messages) into a
-//! `serde_json::Value` without knowing the concrete Rust type at compile time.
+//! Used by `spel inspect` and `spel send` to decode an actor's state, and by `spel tx` and
+//! `spel sign` to decode a message, into a `serde_json::Value` without knowing the concrete Rust
+//! type at compile time.
 
 use crate::idl::{IdlEnumVariant, IdlField, IdlType, IdlTypeDef, SpelIdl};
 use base58::ToBase58;

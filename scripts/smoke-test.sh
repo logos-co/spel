@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# End-to-end smoke test: `spel init` → guest build → IDL → deploy → public and private sends →
-# tx lookups → program-info → upgrade → finalize, against a local standalone sequencer.
+# End-to-end smoke test: `spel init` → guest build → IDL → deploy → public sends (dry runs,
+# `encode`, a refused unsigned call) → `spel transfer` and private sends → tx lookups →
+# program-info → upgrade (refused from another wallet and for the deployed code) → finalize,
+# against a local standalone sequencer.
 #
 # Usage: LEZ_DIR=<logos-execution-zone checkout> scripts/smoke-test.sh [WORK_DIR]
 #
 # Needs Docker and cargo-risczero (the guest builds in Docker), python3 and curl, and in LEZ_DIR,
-# checked out at the tag spel links (v0.4.0-rc3), a standalone sequencer and the wallet:
+# checked out at the LEZ version spel links (the tag or rev in spel-cli/Cargo.toml), a standalone
+# sequencer and the wallet:
 #
 #     cargo build --release --features standalone -p sequencer_service
 #     cargo build --release -p wallet
@@ -15,7 +18,8 @@
 #   SEQUENCER_BIN   default: $LEZ_DIR/target/release/sequencer_service
 #   WALLET_BIN      default: $LEZ_DIR/target/release/wallet, else `wallet` on PATH
 #   SPEL_BIN        default: built from this checkout (release)
-#   SPEL_INIT_ARGS  `spel init` flags for spel-attrs; default: --spel-path <this checkout>
+#   SPEL_INIT_ARGS  `spel init` flags (spel-attrs, and --lez-tag/--lez-rev when LEZ_DIR isn't
+#                   at `spel init`'s default tag); default: --spel-path <this checkout>
 #   WORK_DIR        default: ${TMPDIR:-/tmp}/spel-smoke
 #
 # Everything it writes (project, sequencer home, wallet home, logs) stays in WORK_DIR, which

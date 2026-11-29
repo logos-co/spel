@@ -1,10 +1,11 @@
 //! `spel inspect ACCOUNT[@PROGRAM]`: read an actor's state and decode it with the IDL.
 //!
-//! An account holds one state per program. With a program (`@PROGRAM`, `--program`, or the
-//! `spel.toml` program named like the IDL) the actor's state is decoded as the IDL's state
-//! type, or as `--type`. An IDL with several state types prints the state as hex and lists them,
-//! unless `--type` picks one. Without a program, every program holding state on the account is
-//! listed.
+//! An account holds one state per program. With a program (`@PROGRAM`, `--program` or the
+//! default `spel.toml` program, else the `spel.toml` program named like the IDL) the actor's
+//! state is decoded as the IDL's state type, or as `--type`. An IDL with several state types
+//! prints the state as hex and lists them, unless `--type` picks one. The native token's state
+//! is the account's balance. Without a program, every program holding state on the account is
+//! listed. A private account is read from the wallet's decrypted copy, synced first.
 //! `--data HEX` decodes offline.
 
 use std::process;

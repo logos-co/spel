@@ -15,7 +15,7 @@ pub fn print_help(idl: &SpelIdl, binary_name: &str) {
         binary_name
     );
     println!(
-        "  {} [OPTIONS] -- <COMMAND> [ARGS]     (without spel.toml)",
+        "  {} [OPTIONS] <COMMAND> [ARGS]        (without spel.toml)",
         binary_name
     );
     println!();
@@ -23,6 +23,8 @@ pub fn print_help(idl: &SpelIdl, binary_name: &str) {
     println!("  -i, --idl <FILE>           IDL JSON file (or set in spel.toml)");
     println!("  -p, --program <NAME|ADDRESS>");
     println!("                             Program name from spel.toml or its address");
+    println!("  --fee-payer <ACCOUNT>      The account paying the fees");
+    println!("  --binary <FILE>            A program binary, for private calls (repeatable)");
     println!();
     println!("COMMANDS:");
     println!("  program-id <FILE> [--format hex|json]  Extract the ImageID from program binaries");
@@ -35,11 +37,12 @@ pub fn print_help(idl: &SpelIdl, binary_name: &str) {
         "  send --root <ACCOUNT>[@<PROGRAM>] [--actor A[@P]]... [--signer A]... [--no-auto-actors]"
     );
     println!("       [--seal DEST]... [--recover DEST]... [--fee-payer A] [--gas-limit N]");
-    println!("       [--dry-run[=json]] -- <MESSAGE> [ARGS]");
+    println!("       [--dry-run[=json]] [--export FILE [--co-signer A]...] [--] <MESSAGE> [ARGS]");
     println!("                             Send a message; prints the transaction hash. A private");
     println!("                             account or a credit makes it a private call (--binary)");
-    println!("  pda <SEED>... --owner A | --group G [--register [--label L] [--rescan]]");
-    println!("                             Derive (and record) a private PDA");
+    println!("  pda <SEED>... [--owner A | --group G [--register [--label L] [--rescan]]]");
+    println!("                             Derive a public PDA of --program, or (and record) a");
+    println!("                             private one");
     println!("  blind <BASE> <FACTOR> [--hex]  AccountId::blinded");
     println!("  transfer --from A --to B --amount N  Move native balance");
     println!("  encode <MESSAGE> [ARGS]    Print a message's Borsh encoding as hex");
@@ -48,6 +51,10 @@ pub fn print_help(idl: &SpelIdl, binary_name: &str) {
     );
     println!("                             Missing values come from spel.toml (`core`, [idl-gen])");
     println!("  idl                        Print the IDL");
+    println!("  tx <HASH> [--wait] [--format text|json]  Look up a transaction");
+    println!("  sign <FILE> [--yes] / submit <FILE>      Sign / send an exported transaction");
+    println!("  init, deploy, upgrade, finalize, program-info");
+    println!("                             Scaffold, deploy and manage: `{binary_name} <COMMAND> --help`");
     println!();
     println!("MESSAGES:");
     for message in &idl.messages {
@@ -61,7 +68,7 @@ pub fn print_help(idl: &SpelIdl, binary_name: &str) {
     println!();
     println!("TYPE FORMATS:");
     println!("  u128, u64, u32, u8    Decimal number");
-    println!("  account_id            Base58 or 64-char hex");
+    println!("  account_id            Base58 or 64-char hex; send also takes a wallet label or keys:FILE");
     println!("  [u8; N]               Hex string (2*N hex chars) or UTF-8 string (≤N chars, right-padded)");
     println!("  Option<T>             The value, or `none`");
     println!("  struct                JSON object keyed by field name");

@@ -11,9 +11,13 @@
 //! before sending lists them. Nothing else authorizes: not `--actor`, not the root.
 //!
 //! The wallet simulates the transaction first and doesn't send one that would be refused, by the
-//! program or by LEZ's rules; `send` prints the reason and exits with [`EXIT_NO_CHANGE`]. Otherwise it reads every
-//! declared actor before and after inclusion and reports what changed. Inclusion with no change
-//! (a no-op, or a refusal the simulation didn't foresee) also exits with [`EXIT_NO_CHANGE`].
+//! program or by LEZ's rules; `send` prints the reason and exits with [`EXIT_NO_CHANGE`].
+//! Otherwise it reads every declared actor before and after inclusion and reports what changed.
+//! Inclusion with no change (a no-op, or a refusal the simulation didn't foresee), or a revert,
+//! also exits with [`EXIT_NO_CHANGE`].
+//!
+//! `--dry-run` prints the plan and sends nothing; `--export FILE` writes the signed public
+//! transaction for its `--co-signer`s instead of sending it ([`crate::exchange`]).
 //!
 //! A call that declares a private account, or credits one with `--seal` / `--recover`, is a
 //! privacy-preserving transaction ([`crate::private`]). Its access list isn't filled from the
@@ -45,10 +49,10 @@ use crate::hex::{decode_bytes_32, hex_encode};
 pub const EXIT_NO_CHANGE: i32 = 2;
 
 pub const USAGE: &str =
-    "Usage: spel send --idl <IDL> --root <ACCOUNT>[@<PROGRAM>] [--actor <ACCOUNT>[@<PROGRAM>]]... \
+    "Usage: spel [--idl <IDL>] send --root <ACCOUNT>[@<PROGRAM>] [--actor <ACCOUNT>[@<PROGRAM>]]... \
      [--signer <ACCOUNT>]... [--co-signer <ACCOUNT>]... [--seal <DEST>]... [--recover <DEST>]... \
-     [--no-auto-actors] [--fee-payer <ACCOUNT>] [--gas-limit <N>] [--dry-run[=json]] \
-     [--export <FILE>] [--] <MESSAGE> [--field value]...";
+     [--no-auto-actors] [--fee-payer <ACCOUNT>] [--binary <FILE>]... [--gas-limit <N>] \
+     [--dry-run[=json]] [--export <FILE>] [--] <MESSAGE> [--field value]...";
 
 /// How many undeclared actors a private send adds from simulation before giving up.
 const MAX_INFERRED: usize = 8;

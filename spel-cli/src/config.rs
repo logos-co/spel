@@ -20,11 +20,14 @@ pub struct ProgramConfig {
     ///
     /// Since LEZ v0.2.5 this — not the image id — is what identifies a program on
     /// chain, and it is chosen at deploy time rather than derived from the
-    /// binary, so it has to be recorded here per deployment.
+    /// binary, so it has to be recorded per deployment: `spel deploy` writes it
+    /// here ([`record_address`]); `spel upgrade` keeps it.
     pub address: Option<String>,
     pub idl: Option<String>,
-    /// The packaged program binary. Needed only for the privacy-preserving path,
-    /// which proves against the ELF; a public transaction needs just `address`.
+    /// The packaged program binary: what `spel deploy` / `spel upgrade` upload and
+    /// `program-info --verify` compares by default, and what a privacy-preserving call
+    /// proves with when it is the deployed code (else the code is loaded from the
+    /// chain). A public transaction needs just `address`.
     pub binary: Option<String>,
     /// The program's core crate, which `spel generate-idl` reads when no `<CRATE_DIR>` is given.
     pub core: Option<String>,

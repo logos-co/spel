@@ -10,8 +10,9 @@
 #   - a sealed credit (`--seal keys:FILE`) to a private account of another wallet, refused
 #     without it, with the `--seal` named;
 #   - loading the program from the chain, for a call made outside the project (no local binary);
-# Then a public seat (boss) pays from a public treasury, a credit from public execution, so it
-# goes with a recovery binding (`--recover`):
+# Then a public seat (boss) pays from a public treasury, a public PDA (`spel pda`) that a transfer
+# by its bare id can't fund, only one by program and seed (`--to pda:SEED`). Its payment is a
+# credit from public execution, so it goes with a recovery binding (`--recover`):
 #   - while the employee has no binding, the call is private, publishes it, and a private
 #     `--fee-payer` pays;
 #   - once bound, the same call is public: a private `--fee-payer` is refused before sending, a

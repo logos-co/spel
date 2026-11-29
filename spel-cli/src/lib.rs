@@ -2,10 +2,11 @@
 //!
 //! Provides:
 //! - IDL parsing and type-aware argument handling
-//! - risc0-compatible serialization
-//! - PDA computation from raw seeds
+//! - Borsh encoding of messages from CLI arguments
+//! - PDA computation from raw seeds, and private PDAs
 //! - Binary inspection (ProgramId extraction)
-//! - Program deployment
+//! - Program deployment, upgrade and finalization, and what is deployed (`program-info`)
+//! - Transaction lookup (`tx`), multi-wallet signing (`send --export`, `sign`, `submit`)
 //!
 //! `spel send` delivers a message to an actor; `encode` prints a message's bytes.
 //!
@@ -712,20 +713,39 @@ pub async fn run() {
     }
 
     if idl_path.is_empty() {
-        eprintln!("Usage: {} [OPTIONS] -- <COMMAND> [ARGS]", args[0]);
+        eprintln!("Usage: {} [OPTIONS] <COMMAND> [ARGS]", args[0]);
         eprintln!();
         eprintln!(
             "Tip: create a spel.toml with [program] or [programs.<name>] to avoid passing flags."
         );
         eprintln!();
+        eprintln!("Options:");
+        eprintln!(
+            "  -i, --idl <FILE>              IDL JSON file (default: the spel.toml program's)"
+        );
+        eprintln!("  -p, --program <NAME|ADDRESS>  A spel.toml program, or a program's address");
+        eprintln!("  --fee-payer <ACCOUNT>         The funded account paying the fees");
+        eprintln!(
+            "  --binary <FILE>               A program binary (deploy, upgrade, program-info;"
+        );
+        eprintln!("                                repeatable for send's private calls)");
+        eprintln!("  --format <FORMAT>             program-id, program-info and tx output");
+        eprintln!("  -t, --type <TYPE>, -d, --data <HEX>  inspect's");
+        eprintln!();
         eprintln!("Commands that don't need --idl:");
         eprintln!("  init <PROJECT>           Scaffold an actor program (spel init --help)");
-        eprintln!("  deploy [BINARY] --fee-payer <ADDRESS>  Deploy a program, print its address");
-        eprintln!("  upgrade [BINARY] --fee-payer <ADDRESS> Upload new code to the --program, same address");
-        eprintln!("  finalize --fee-payer <ADDRESS>         Make the --program immutable");
-        eprintln!("  program-info [<NAME|ADDRESS>] [--verify [BINARY]]  What is deployed, who can upgrade it");
+        eprintln!("  deploy [BINARY] --fee-payer <ADDRESS> [--immutable] [--no-save]");
+        eprintln!("                           Deploy a program, print its address, record it in spel.toml");
+        eprintln!("  upgrade [BINARY] --fee-payer <ADDRESS> [--immutable]");
         eprintln!(
-            "  tx <HASH> [--wait]       Look up a transaction: block, status, decoded message"
+            "                           Upload new code to the --program, keeping its address"
+        );
+        eprintln!("  finalize --fee-payer <ADDRESS>  Make the --program immutable");
+        eprintln!("  program-info [<NAME|ADDRESS>] [--verify [BINARY]] [--format text|json]");
+        eprintln!("                           What is deployed, who can upgrade it");
+        eprintln!("  tx <HASH> [--wait] [--format text|json]");
+        eprintln!(
+            "                           Look up a transaction: block, status, decoded message"
         );
         eprintln!(
             "  program-id <FILE> [FILE...]  Extract ProgramId from program .bin (R0BF) binary(ies)"
@@ -735,11 +755,13 @@ pub async fn run() {
         eprintln!(
             "  generate-idl [<CRATE_DIR>] [--message <ENUM>] [--state <TYPE>]... [--events <MODULE>]"
         );
+        eprintln!("               [--namespace <NAME>]");
         eprintln!(
             "                           Missing values come from spel.toml (`core`, [idl-gen])"
         );
         eprintln!();
-        eprintln!("  pda --program <HEX> <SEED> [SEED...]  Compute a public PDA from raw seeds");
+        eprintln!("  --program <NAME|ADDRESS> pda <SEED> [SEED...]");
+        eprintln!("                           Compute a public PDA from raw seeds");
         eprintln!(
             "  {}",
             private_cmds::PDA_USAGE.trim_start_matches("Usage: spel ")
@@ -757,7 +779,15 @@ pub async fn run() {
         eprintln!(
             "  submit <FILE>            Send an exported transaction once every signer signed"
         );
-        eprintln!("send, encode and idl need an IDL: pass --idl or name a spel.toml program with --program.");
+        eprintln!();
+        eprintln!("Commands that need an IDL (--idl, or a spel.toml program):");
+        eprintln!(
+            "  send --root <ACCOUNT>[@<PROGRAM>] [SEND OPTIONS] [--] <MESSAGE> [--field value]..."
+        );
+        eprintln!("                           Send a message to an actor");
+        eprintln!("  encode <MESSAGE> [--field value]...  Print a message's Borsh encoding as hex");
+        eprintln!("  idl                      Print the IDL");
+        eprintln!("  --help                   send's options and the IDL's messages");
         process::exit(1);
     }
 
@@ -840,7 +870,6 @@ pub async fn run() {
     }
 }
 
-/// `[programs.<name>] address = …` entries of spel.toml, for `NAME` in `ACCOUNT@NAME`.
 /// Record a deploy's address in the spel.toml entry whose `binary` was deployed, unless `save`
 /// is off or no entry has it; otherwise say how to address the program.
 fn record_deployment(
@@ -885,6 +914,7 @@ fn record_deployment(
     }
 }
 
+/// `[programs.<name>] address = …` entries of spel.toml, for `NAME` in `ACCOUNT@NAME`.
 fn config_programs(config: Option<&SpelConfig>) -> Vec<(String, lee::AccountId)> {
     let Some(programs) = config.and_then(|cfg| cfg.programs.as_ref()) else {
         return Vec::new();
@@ -1075,16 +1105,18 @@ fn load_idl(path: &str) -> SpelIdl {
 
 /// Compute an arbitrary PDA from a program ID and raw seeds — no IDL required.
 ///
-/// Usage: pda --program-id <64-char-hex> <seed1> [seed2] ...
+/// `args` is `--program-id <address> <seed1> [seed2] ...`, built from `spel --program <P> pda`.
 ///
-/// Seeds can be:
-///   - hex string (64 chars = 32 bytes)
-///   - plain string (zero-padded to 32 bytes)
+/// Seeds are read as [`private_cmds::seed_bytes`] reads them:
+///   - `account:<label | id>` (the account's id)
+///   - hex string (64 chars = 32 bytes, optionally `0x`)
+///   - plain string (at most 32 bytes, zero-padded)
 ///
-/// Output: base58 AccountId = SHA-256(PREFIX || program_id || SHA-256(seed1_32 || seed2_32 || ...))
+/// One seed is the PDA seed itself, several are combined as SHA-256(seed1 || seed2 || ...)
+/// ([`private_cmds::combine_seeds`]). Output: the base58 `AccountId::for_public_pda`.
 ///
 /// Example:
-///   multisig --program-id abc123... pda multisig_vault__ <create_key_hex>
+///   spel --program multisig pda multisig_vault__ <create_key_hex>
 fn compute_pda_raw(args: &[String]) {
     use lee::AccountId;
     use lee_core::program::PdaSeed;

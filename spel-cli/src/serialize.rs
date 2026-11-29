@@ -1,4 +1,5 @@
-//! risc0-compatible serialization for IDL instruction data.
+//! Borsh encoding of IDL-typed message values, as the program's derived `BorshDeserialize`
+//! reads them (`spel encode`, `spel send`).
 
 use crate::parse::ParsedValue;
 use spel_framework_core::idl::IdlType;
@@ -206,7 +207,7 @@ fn primitive_to_dynamic(prim: &str, val: &ParsedValue) -> Result<DynamicValue, S
 impl DynamicValue {
     /// Append this value's Borsh encoding to `out`.
     ///
-    /// Borsh is the instruction wire format since LEZ v0.2.5. It is a
+    /// Borsh is the message wire format (since LEZ v0.2.5). It is a
     /// length-prefixed little-endian format with no field names and no padding:
     ///
     /// - integers little-endian, `bool` as one byte
@@ -273,14 +274,17 @@ fn variant_tag(index: u32) -> Result<u8, SerializeError> {
     })
 }
 
-/// Serialize an instruction to the Borsh wire format LEZ reads (`Vec<u8>`).
+/// Serialize a message to the Borsh wire format LEZ delivers to the program (`Vec<u8>`).
 ///
 /// Produces the variant tag byte, then each field in order — matching the
-/// `#[derive(BorshSerialize)]` layout of the `Instruction` enum the guest
-/// deserializes with `read_lee_call`.
+/// `#[derive(BorshSerialize)]` layout of the program's `Message` enum, which the
+/// guest's `actor_entrypoint!` decodes.
 ///
-/// Because the tag leads, instruction variants are append-only: inserting one
+/// Because the tag leads, message variants are append-only: inserting one
 /// shifts the encoding of every variant after it.
+///
+/// # Errors
+/// A value that doesn't match its type, or a variant index past 255.
 pub fn serialize_to_borsh(
     variant_index: u32,
     parsed_args: &[(&IdlType, &ParsedValue)],

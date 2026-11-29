@@ -3,7 +3,7 @@
 # standalone sequencer and a wallet. Source it, then:
 #
 #     e2e_init <tag> <default work dir> "$@"   # checks, recreates WORK_DIR, builds spel
-#     e2e_scaffold <project>                    # spel init, host tests, guest, IDL
+#     e2e_scaffold <project> [<fixture>]        # spel init, host tests, guest, IDL
 #     e2e_chain                                 # sequencer, wallet, funded FEE_PAYER
 #     e2e_deploy                                # make deploy; the address lands in spel.toml
 #

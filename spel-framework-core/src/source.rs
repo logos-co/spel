@@ -154,10 +154,11 @@ fn mod_file_path(m: &syn::ItemMod, base_dir: &Path) -> Option<PathBuf> {
 /// - `#[cfg(test)]` — always excluded (test-only).
 /// - `#[cfg(feature = "...")]` — excluded (unknown which features are enabled).
 /// - `#[cfg(any(test, ...))]` / `#[cfg(any(feature = "...", ...))]` — excluded
-///   if *any* alternative references `test` or `feature`.
+///   only if *every* alternative references `test` or `feature`.
+/// - `#[cfg(all(...))]` — excluded if any condition references `test` or `feature`
+///   (outside `not(...)`).
 ///
 /// Does **not** handle:
-/// - `#[cfg(all(...))]` — compound expressions requiring all conditions.
 /// - Target-triple cfgs (`target_os`, `windows`, etc.) — unresolvable at
 ///   IDL-gen time without knowing the build target.
 ///

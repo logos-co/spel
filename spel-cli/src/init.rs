@@ -179,7 +179,8 @@ resolver = "2"
                 r#"# {project}: a spel project. Paths are relative to this file.
 #
 # `address` is the program's header account, which `spel deploy` prints. It isn't derivable
-# from the binary, and every deploy creates a new one; `spel deploy` records it here.
+# from the binary, and every deploy creates a new one; `spel deploy` records it here, and
+# `spel upgrade` keeps it.
 
 [programs.{snake}]
 # address = ""
@@ -196,7 +197,7 @@ core   = "{core}"
 #
 #   make build                 the guest binary (needs the risc0 toolchain and Docker)
 #   make idl                   {snake}-idl.json, from {core}
-#   make deploy FEE_PAYER=…    deploy, and record the address in spel.toml
+#   make deploy FEE_PAYER=…    spel deploy, which records the address in spel.toml
 #   make test                  the handler's unit tests
 
 SHELL := /bin/bash
@@ -248,6 +249,9 @@ make idl                        # spel generate-idl, no flags: the core crate ma
 make deploy FEE_PAYER=<account> # a funded account in the wallet at LEE_WALLET_HOME_DIR
 ```
 
+`make deploy` runs `spel deploy`, which prints the program's address and records it in
+`spel.toml`.
+
 ## Send and inspect
 
 Accounts are labels in LEZ's wallet (`wallet account new public --label alice`).
@@ -276,7 +280,11 @@ spel inspect carol@{snake}      # read from the wallet's decrypted copy
 
 - Messages and state are Borsh: add new message variants at the end, never reorder or edit
   existing ones, since a variant's position is its tag.
-- After a change, `make build idl` and deploy again (a new deploy is a new address).
+- After a change, `make build idl`, then `spel upgrade --fee-payer <account>`: the new code
+  goes to the address in `spel.toml`, and the state stays. Only the wallet that deployed the
+  program can upgrade it, and `spel finalize` makes it immutable. `make deploy` again would
+  deploy a new program at a new address (and record that one).
+- `spel program-info --verify` shows what is deployed and whether it is your build.
 - Events: mark the program's event trait `#[cfg_attr(feature = "idl", spel_attrs::event)]`, and
   `make idl` lists its impls.
 "#

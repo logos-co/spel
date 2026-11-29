@@ -326,8 +326,8 @@ pub fn undeclared_actor(error: &ExecutionFailureKind) -> Option<Actor> {
 }
 
 /// The destination of an async message from private execution that nothing seals, from the
-/// wallet's refusal: "No recipient material seals an async message to <id>". The wallet reports it
-/// only as text (`InvalidInput`), so a reworded message just loses the hint.
+/// wallet's refusal: `No recipient material seals an async message to <id>`. The wallet reports
+/// it only as text (`InvalidInput`), so a reworded message just loses the hint.
 #[must_use]
 pub fn unsealed_destination(error: &str) -> Option<AccountId> {
     const MARKER: &str = "No recipient material seals an async message to ";
@@ -470,10 +470,10 @@ enum PdaEntry {
 }
 
 /// Derive `program`'s private PDA of `seed` under `keys`. A group's derivation needs the
-/// program's image id, so its `binary`.
+/// program's ImageID, `image` (read from its deployed header).
 ///
 /// # Errors
-/// If the owner or group isn't in the wallet, or the binary can't be read.
+/// If the owner or group isn't in the wallet, or a group's `image` is missing.
 pub fn derive_private_pda(
     names: &Names<'_>,
     program: AccountId,

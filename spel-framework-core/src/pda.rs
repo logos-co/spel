@@ -142,6 +142,9 @@ pub fn compute_pda_multi(account_id: &AccountId, seeds: &[&dyn ToSeed]) -> Accou
 ///
 /// Pads each seed to 32 bytes and then delegates to [`compute_pda`]. This is the variant
 /// used by generated FFI code where seeds arrive as `&[u8]` rather than `&[u8; 32]`.
+///
+/// # Errors
+/// If `seeds` is empty or a seed is longer than 32 bytes.
 pub fn compute_pda_raw(account_id: &AccountId, seeds: &[&[u8]]) -> Result<AccountId, String> {
     if seeds.is_empty() {
         return Err("PDA requires at least one seed".into());
@@ -168,7 +171,8 @@ pub fn compute_pda_raw(account_id: &AccountId, seeds: &[&[u8]]) -> Result<Accoun
 /// - `<hex>` — exactly 64 hex characters (tried before base58 to avoid ambiguity)
 /// - `<base58>` — base58-encoded 32-byte value (~44 chars)
 ///
-/// Returns an error if the string does not match any of the above or decodes to a length other than 32.
+/// # Errors
+/// If the string matches none of the above, or decodes to a length other than 32.
 pub fn parse_bytes32(input: &str) -> Result<[u8; 32], String> {
     let s = input
         .strip_prefix("Public/")
