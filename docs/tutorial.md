@@ -106,7 +106,8 @@ echo $TOKEN
 `spel deploy` creates a header account and the segment accounts the binary needs, uploads it
 through LEZ's program loader, and prints the program's address: the header account. That
 address, not the ImageID (`spel program-id`), is how the program is named from now on. Every
-deploy gets a new one.
+deploy gets a new one; to change the code and keep the address, `spel --program $TOKEN upgrade
+<new>.bin --fee-payer $PAYER` (from the same wallet, until `spel finalize` makes it immutable).
 
 ## 5. Name things: `spel.toml` and wallet labels
 

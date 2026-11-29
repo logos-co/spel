@@ -569,7 +569,46 @@ address (the header account) on stdout; progress goes to stderr, so
 `--fee-payer` must be a funded account in the wallet, since the new accounts hold nothing.
 `--immutable` marks the program as one that can't be upgraded later.
 
-Each deploy produces a new address. The header's key stays in the wallet.
+Each deploy produces a new address. The header's key stays in the wallet: it is what
+[`upgrade`](#upgrade) and [`finalize`](#finalize) sign with.
+
+---
+
+## `upgrade`
+
+```bash
+spel [--program <NAME|ADDRESS>] upgrade [BINARY] --fee-payer <ACCOUNT> [--immutable]
+```
+
+Uploads new code for a deployed program and keeps its address: the binary goes to a fresh
+segment chain (segments are write-once), then the header is rewritten to point at it. Actor
+state, PDAs and the program's address are unchanged; the ImageID is the new code's.
+
+The program is `--program`, else the `spel.toml` program's `address`; `BINARY` defaults to its
+`binary`. Before anything is paid, `upgrade` refuses:
+- a program that isn't deployed through the program loader, or is immutable;
+- a program whose header key this wallet doesn't hold: only the wallet that deployed it can
+  upgrade it;
+- a binary that is the code already deployed (same ImageID).
+
+`--immutable` makes the upgraded program immutable. The address goes to stdout, progress and
+the old and new ImageIDs to stderr. The old segments stay on chain.
+
+A group private PDA derives from the program's ImageID: one registered before the upgrade
+keeps working, but deriving it afresh afterwards gives another address (see
+[Private PDAs](#private-pdas)).
+
+---
+
+## `finalize`
+
+```bash
+spel [--program <NAME|ADDRESS>] finalize --fee-payer <ACCOUNT>
+```
+
+Makes a deployed program immutable without changing its code: the header is rewritten with
+its current segment chain and `immutable` set. No upgrade is possible afterwards. The same
+checks as `upgrade` apply (a mutable program, its header key in this wallet).
 
 ---
 

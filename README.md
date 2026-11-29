@@ -73,6 +73,8 @@ spel inspect alice@token
 | `inspect <ACCOUNT>[@<PROGRAM>]` | read and decode an actor's state (a private one from the wallet's decrypted copy), or list every program holding state on an account |
 | `encode <MESSAGE> [--field value]…` | print a message's Borsh bytes as hex |
 | `deploy [BINARY] --fee-payer <ACCOUNT>` | deploy a program through LEZ's program loader, print its address |
+| `upgrade [BINARY] --fee-payer <ACCOUNT> [--immutable]` | upload new code for the `--program`, keeping its address |
+| `finalize --fee-payer <ACCOUNT>` | make the `--program` immutable, keeping its code |
 | `program-id <FILE>…` | print a binary's ImageID (not its address) |
 | `--program <ADDRESS> pda <SEED>…` | derive a public PDA from raw seeds |
 | `pda <SEED> --owner <ACCOUNT> \| --group <GROUP> [--register]` | derive a private PDA under an owned account's keys or a wallet group's, and record it in the wallet |

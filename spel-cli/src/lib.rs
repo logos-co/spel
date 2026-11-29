@@ -32,6 +32,30 @@ use inspect::inspect_binaries;
 use spel_framework_core::idl::SpelIdl;
 use std::{env, fs, process};
 
+const DEPLOY_HELP: &str = "\
+Deploy a program through LEZ's program_loader: create a header account
+and the segment accounts the binary needs in the wallet, upload it, and
+print the program address (the header account) on stdout.
+
+BINARY defaults to the spel.toml program's `binary`. The new accounts
+hold nothing, so --fee-payer must name a funded account in the wallet.
+--immutable deploys a program that can never be upgraded.";
+
+const UPGRADE_HELP: &str = "\
+Upload new code for a deployed program, keeping its address: a fresh
+segment chain, then the header rewritten to point at it.
+
+The program is --program, or the spel.toml program's `address`; BINARY
+defaults to its `binary`. Only the wallet that deployed the program holds
+its header's key, and an immutable program can't be upgraded: both are
+checked, and a binary that is the deployed code is refused, before
+anything is paid. --immutable makes the upgraded program immutable.";
+
+const FINALIZE_HELP: &str = "\
+Make a deployed program immutable, keeping its code: it can't be
+upgraded afterwards. The program is --program, or the spel.toml
+program's `address`. Only the wallet that deployed it can do this.";
+
 /// Run the generic IDL-driven CLI. Call this from your program's main():
 ///
 /// ```no_run
@@ -442,53 +466,64 @@ pub async fn run() {
                 compute_pda_raw(&raw_args);
                 return;
             },
-            "deploy" => {
+            command @ ("deploy" | "upgrade" | "finalize") => {
+                let (usage, help) = match command {
+                    "deploy" => (deploy::DEPLOY_USAGE, DEPLOY_HELP),
+                    "upgrade" => (deploy::UPGRADE_USAGE, UPGRADE_HELP),
+                    _ => (deploy::FINALIZE_USAGE, FINALIZE_HELP),
+                };
                 let mut immutable = false;
                 let mut binary: Option<String> = None;
                 for arg in &remaining_args[2..] {
                     match arg.as_str() {
-                        "--immutable" => immutable = true,
+                        "--immutable" if command != "finalize" => immutable = true,
                         "-h" | "--help" => {
-                            println!(
-                                "Usage: spel deploy [BINARY] --fee-payer <ADDRESS> [--immutable]"
-                            );
+                            println!("{usage}");
                             println!();
-                            println!("Deploy a program through LEZ's program_loader: create a header account");
-                            println!("and the segment accounts the binary needs in the wallet, upload it, and");
-                            println!("print the program address (the header account) on stdout.");
-                            println!();
-                            println!("BINARY defaults to the spel.toml program's `binary`. The new accounts");
-                            println!("hold nothing, so --fee-payer must name a funded account in the wallet.");
+                            println!("{help}");
                             return;
                         },
                         s if s.starts_with('-') => {
-                            eprintln!("❌ spel deploy: unknown option '{}'", s);
+                            eprintln!("❌ spel {command}: unknown option '{s}'");
+                            eprintln!("   {usage}");
+                            process::exit(1);
+                        },
+                        s if command == "finalize" => {
+                            eprintln!("❌ spel finalize takes no binary: it keeps the deployed code ('{s}')");
                             process::exit(1);
                         },
                         s if binary.is_none() => binary = Some(s.to_string()),
                         s => {
-                            eprintln!("❌ spel deploy takes one binary, got another: '{}'", s);
+                            eprintln!("❌ spel {command} takes one binary, got another: '{s}'");
                             process::exit(1);
                         },
                     }
                 }
+                if command == "finalize" {
+                    deploy::finalize_command(program_address.as_deref(), fee_payer.as_deref())
+                        .await;
+                    return;
+                }
                 if binary.is_none() {
-                    one_binary("deploy");
+                    one_binary(command);
                 }
                 let binary = binary.or(program_path.clone()).unwrap_or_else(|| {
-                    eprintln!(
-                        "Usage: {} deploy [BINARY] --fee-payer <ADDRESS> [--immutable]",
-                        args[0]
-                    );
+                    eprintln!("{usage}");
                     eprintln!("   (no BINARY given and no spel.toml program with a `binary`)");
                     process::exit(1);
                 });
-                deploy::deploy_command(
-                    std::path::Path::new(&binary),
-                    fee_payer.as_deref(),
-                    immutable,
-                )
-                .await;
+                let binary = std::path::Path::new(&binary);
+                if command == "deploy" {
+                    deploy::deploy_command(binary, fee_payer.as_deref(), immutable).await;
+                } else {
+                    deploy::upgrade_command(
+                        binary,
+                        program_address.as_deref(),
+                        fee_payer.as_deref(),
+                        immutable,
+                    )
+                    .await;
+                }
                 return;
             },
             _ => {},
@@ -505,6 +540,8 @@ pub async fn run() {
         eprintln!("Commands that don't need --idl:");
         eprintln!("  init <PROJECT>           Scaffold an actor program (spel init --help)");
         eprintln!("  deploy [BINARY] --fee-payer <ADDRESS>  Deploy a program, print its address");
+        eprintln!("  upgrade [BINARY] --fee-payer <ADDRESS> Upload new code to the --program, same address");
+        eprintln!("  finalize --fee-payer <ADDRESS>         Make the --program immutable");
         eprintln!(
             "  program-id <FILE> [FILE...]  Extract ProgramId from program .bin (R0BF) binary(ies)"
         );

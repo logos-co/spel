@@ -13,7 +13,7 @@ spel [GLOBAL OPTIONS] -- <COMMAND> [ARGS]     # `--` keeps message fields apart 
 | --- | --- |
 | `-i, --idl <FILE>` | IDL v2 file (overrides spel.toml) |
 | `-p, --program <NAME\|ADDRESS>` | spel.toml program (also loads its IDL) or a program address |
-| `--fee-payer <ACCOUNT>` | pays fees (`send`, `deploy`); may be outside the access list; the wallet must hold its key; a private call's payer is an owned private account |
+| `--fee-payer <ACCOUNT>` | pays fees (`send`, `deploy`, `upgrade`, `finalize`); may be outside the access list; the wallet must hold its key; a private call's payer is an owned private account |
 | `-t, --type <TYPE>` | `inspect`: decode as this type |
 | `-d, --data <HEX>` | `inspect`: decode offline |
 | `--format text\|hex\|json` | `program-id` output |
@@ -142,10 +142,12 @@ A counter: `<snake>_core` (markers behind feature `idl`), `<snake>_program` (han
 tests), `guest/` (risc0, Docker build), spel.toml, Makefile (`build`, `idl`, `deploy`, `test`).
 Defaults: LEZ `v0.4.0-rc3`, spel-attrs at this spel's commit.
 
-### deploy, program-id, pda, idl
+### deploy, upgrade, finalize, program-id, pda, idl
 
 ```bash
 ADDR=$(spel deploy target/guest/token.bin --fee-payer <funded> [--immutable])
+spel --program token upgrade [BINARY] --fee-payer <funded> [--immutable]   # new code, same address
+spel --program token finalize --fee-payer <funded>          # immutable, code unchanged
 spel program-id target/guest/token.bin --format hex        # ImageID, not the address
 spel --program <ADDRESS> pda vault <64-hex-seed>           # public PDA from raw seeds
 spel -p <P> pda account:seat --owner seat --register --label treasury       # private PDA, owner's keys

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end smoke test: `spel init` → guest build → IDL → deploy → public and private sends,
-# against a local standalone sequencer.
+# End-to-end smoke test: `spel init` → guest build → IDL → deploy → public and private sends →
+# upgrade → finalize, against a local standalone sequencer.
 #
 # Usage: LEZ_DIR=<logos-execution-zone checkout> scripts/smoke-test.sh [WORK_DIR]
 #
@@ -66,5 +66,54 @@ send 0 private-increment send --root carol --signer carol -- increment --by 7
 count_is "carol@$PROGRAM" 7
 send 2 private-unsigned send --root carol -- increment --by 1
 count_is "carol@$PROGRAM" 7
+
+# ─── Upgrade ──────────────────────────────────────────────────────────────
+
+log "Upgrade..."
+ADDRESS="$(sed -n 's/^address = "\(.*\)"/\1/p' spel.toml)"
+BINARY="guest/target/riscv32im-risc0-zkvm-elf/docker/$PROGRAM.bin"
+OLD_IMAGE="$("$SPEL_BIN" program-id "$BINARY" --format hex)"
+
+# Another wallet doesn't hold the header's key: refused before anything is paid.
+e2e_wallet "$WORK_DIR/wallet-b"
+FEE_PAYER_B="$(lez_fee_payer "$WALLET_BIN")"
+[ -n "$FEE_PAYER_B" ] || fail "couldn't import the funded debug account into wallet B"
+expect_exit upgrade-other-wallet 1 "$SPEL_BIN" upgrade --fee-payer "$FEE_PAYER_B"
+grep -q "only the wallet that deployed it" "$LOG_DIR/upgrade-other-wallet.log" \
+    || fail "upgrade-other-wallet: wrong reason (see $LOG_DIR/upgrade-other-wallet.log)"
+e2e_wallet "$WORK_DIR/wallet"
+
+# The deployed code again: nothing to upload.
+expect_exit upgrade-same 1 "$SPEL_BIN" upgrade --fee-payer "$FEE_PAYER"
+grep -q "the code already deployed" "$LOG_DIR/upgrade-same.log" \
+    || fail "upgrade-same: wrong reason (see $LOG_DIR/upgrade-same.log)"
+
+# Version 2 counts tenfold.
+sed -i.bak 's/checked_add(by)/checked_add(10 * by)/' "${PROGRAM}_program/src/lib.rs"
+rm -f "${PROGRAM}_program/src/lib.rs.bak"
+grep -q 'checked_add(10 \* by)' "${PROGRAM}_program/src/lib.rs" || fail "couldn't change the counter"
+step guest-rebuild make build
+NEW_IMAGE="$("$SPEL_BIN" program-id "$BINARY" --format hex)"
+[ "$NEW_IMAGE" != "$OLD_IMAGE" ] || fail "the rebuilt guest has the old ImageID"
+
+"$SPEL_BIN" upgrade --fee-payer "$FEE_PAYER" > "$LOG_DIR/upgrade.out" 2> "$LOG_DIR/upgrade.log" \
+    || { tail -40 "$LOG_DIR/upgrade.log" >&2; fail "upgrade failed (see $LOG_DIR/upgrade.log)"; }
+[ "$(cat "$LOG_DIR/upgrade.out")" = "$ADDRESS" ] \
+    || fail "upgrade printed $(cat "$LOG_DIR/upgrade.out"), expected the unchanged address $ADDRESS"
+log "  $ADDRESS: ImageID $OLD_IMAGE → $NEW_IMAGE"
+# The state stays; the new code runs, in public and in private calls (spel.toml's binary is v2).
+send 0 upgraded-public send --root alice --signer alice --fee-payer "$FEE_PAYER" -- increment --by 1
+count_is "alice@$PROGRAM" 15
+send 0 upgraded-private send --root carol --signer carol -- increment --by 1
+count_is "carol@$PROGRAM" 17
+
+log "Finalize..."
+step finalize "$SPEL_BIN" finalize --fee-payer "$FEE_PAYER"
+expect_exit upgrade-immutable 1 "$SPEL_BIN" upgrade --fee-payer "$FEE_PAYER"
+grep -q "is immutable" "$LOG_DIR/upgrade-immutable.log" \
+    || fail "upgrade-immutable: wrong reason (see $LOG_DIR/upgrade-immutable.log)"
+expect_exit finalize-again 1 "$SPEL_BIN" finalize --fee-payer "$FEE_PAYER"
+grep -q "is immutable" "$LOG_DIR/finalize-again.log" \
+    || fail "finalize-again: wrong reason (see $LOG_DIR/finalize-again.log)"
 
 log "🎉 Smoke test passed. Logs: $LOG_DIR"

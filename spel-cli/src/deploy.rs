@@ -1,4 +1,5 @@
-//! `spel deploy`: put a program on chain through LEZ's `program_loader`.
+//! `spel deploy`, `spel upgrade`, `spel finalize`: put a program on chain through LEZ's
+//! `program_loader`, and change it later.
 //!
 //! Since LEZ v0.2.5 there is no `wallet deploy-program`. A program is a chain of
 //! segment accounts holding its bytecode plus a header account pointing at the
@@ -7,16 +8,32 @@
 //! argument, so a caller first has to create one header and exactly
 //! `ceil(len / MAX_SEGMENT_DATA_LEN)` segment accounts by hand. This command does
 //! that bookkeeping and prints the header address.
+//!
+//! An upgrade uploads a fresh segment chain (segments are write-once) and rewrites the header to
+//! point at it (`UpdateHeader`), so the address stays. The header's key signs, so only the wallet
+//! that deployed the program can upgrade it, and only while the header isn't immutable.
+//! Finalizing rewrites the header with its current chain and `immutable` set: the code stays,
+//! and no upgrade is possible after it.
 
 use std::path::Path;
 use std::process;
 
+use lee::program::Program;
 use lee::AccountId;
+use lee_core::program::{ProgramHeader, ProgramId};
 use program_loader_core::{MAX_PROGRAM_SEGMENTS, MAX_SEGMENT_DATA_LEN};
 use wallet::program_facades::program_loader::ProgramLoader;
 use wallet::WalletCore;
 
-use crate::hex::decode_bytes_32;
+use crate::hex::{decode_bytes_32, hex_encode};
+use crate::private::program_header;
+use crate::send::Wallet;
+
+pub const DEPLOY_USAGE: &str = "Usage: spel deploy [BINARY] --fee-payer <ADDRESS> [--immutable]";
+pub const UPGRADE_USAGE: &str =
+    "Usage: spel [--program <NAME|ADDRESS>] upgrade [BINARY] --fee-payer <ADDRESS> [--immutable]";
+pub const FINALIZE_USAGE: &str =
+    "Usage: spel [--program <NAME|ADDRESS>] finalize --fee-payer <ADDRESS>";
 
 /// Segment accounts `program_loader` needs for a program binary.
 ///
@@ -35,6 +52,80 @@ pub fn segment_count(len: usize) -> usize {
     len.div_ceil(MAX_SEGMENT_DATA_LEN)
 }
 
+/// An ImageID as `program-id --format hex` prints it: its words' little-endian bytes.
+fn image_hex(id: &ProgramId) -> String {
+    let bytes: Vec<u8> = id.iter().flat_map(|w| w.to_le_bytes()).collect();
+    hex_encode(&bytes)
+}
+
+fn fail(message: impl std::fmt::Display) -> ! {
+    eprintln!("❌ {message}");
+    process::exit(1);
+}
+
+/// Read `binary` and count its segments, refusing an empty file or one over the loader's cap.
+fn read_binary(binary: &Path) -> (Vec<u8>, usize) {
+    let bytes = std::fs::read(binary).unwrap_or_else(|e| {
+        fail(format!(
+            "Cannot read program binary '{}': {}",
+            binary.display(),
+            e
+        ))
+    });
+    if bytes.is_empty() {
+        fail(format!("Program binary '{}' is empty", binary.display()));
+    }
+    let n_segments = segments_for(&bytes);
+    if n_segments > MAX_PROGRAM_SEGMENTS {
+        fail(format!(
+            "'{}' is {} bytes: {} segments of {} bytes, over program_loader's cap of {}",
+            binary.display(),
+            bytes.len(),
+            n_segments,
+            MAX_SEGMENT_DATA_LEN,
+            MAX_PROGRAM_SEGMENTS
+        ));
+    }
+    (bytes, n_segments)
+}
+
+/// The funded account paying for a loader command's transactions.
+fn payer(command: &str, fee_payer: Option<&str>) -> AccountId {
+    match fee_payer {
+        Some(raw) => AccountId::new(
+            decode_bytes_32(raw).unwrap_or_else(|e| fail(format!("--fee-payer '{raw}': {e}"))),
+        ),
+        None => {
+            eprintln!("❌ spel {command} needs --fee-payer <ADDRESS>.");
+            eprintln!("   The header and segment accounts hold nothing, so a funded account in");
+            eprintln!("   this wallet has to pay for the transactions.");
+            process::exit(1);
+        },
+    }
+}
+
+fn open_wallet() -> Wallet {
+    WalletCore::from_env().unwrap_or_else(|e| {
+        eprintln!("❌ Failed to initialize wallet: {:?}", e);
+        eprintln!("   Set LEE_WALLET_HOME_DIR environment variable");
+        process::exit(1);
+    })
+}
+
+/// Create `n` fresh public accounts for segments and save them before anything is uploaded:
+/// once a segment lands it is claimed for good, and its key has to survive a failed upload.
+fn new_segments(wallet: &mut Wallet, n: usize) -> Vec<AccountId> {
+    let segments = (0..n)
+        .map(|_| wallet.create_new_account_public(None).0)
+        .collect();
+    wallet.store_persistent_data().unwrap_or_else(|e| {
+        fail(format!(
+            "Failed to save the new accounts to the wallet: {e:?}"
+        ))
+    });
+    segments
+}
+
 /// Deploy `binary` and print its program address on stdout. Everything else,
 /// including what the wallet library prints, goes to stderr, so
 /// `ADDR=$(spel deploy ...)` works.
@@ -43,72 +134,24 @@ pub fn segment_count(len: usize) -> usize {
 /// nothing, so they cannot pay their own fees: `fee_payer` names a funded account
 /// in the same wallet that pays for every segment and header transaction.
 pub async fn deploy_command(binary: &Path, fee_payer: Option<&str>, immutable: bool) {
-    let bytes = std::fs::read(binary).unwrap_or_else(|e| {
-        eprintln!(
-            "❌ Cannot read program binary '{}': {}",
-            binary.display(),
-            e
-        );
-        process::exit(1);
-    });
-    if bytes.is_empty() {
-        eprintln!("❌ Program binary '{}' is empty", binary.display());
-        process::exit(1);
-    }
-    let n_segments = segments_for(&bytes);
-    if n_segments > MAX_PROGRAM_SEGMENTS {
-        eprintln!(
-            "❌ '{}' is {} bytes: {} segments of {} bytes, over program_loader's cap of {}",
-            binary.display(),
-            bytes.len(),
-            n_segments,
-            MAX_SEGMENT_DATA_LEN,
-            MAX_PROGRAM_SEGMENTS
-        );
-        process::exit(1);
-    }
-
-    let payer = match fee_payer {
-        Some(raw) => AccountId::new(decode_bytes_32(raw).unwrap_or_else(|e| {
-            eprintln!("❌ --fee-payer '{}': {}", raw, e);
-            process::exit(1);
-        })),
-        None => {
-            eprintln!("❌ spel deploy needs --fee-payer <ADDRESS>.");
-            eprintln!("   The header and segment accounts are created fresh and hold nothing,");
-            eprintln!("   so a funded account in this wallet has to pay for the upload.");
-            process::exit(1);
-        },
-    };
+    let (bytes, n_segments) = read_binary(binary);
+    let payer = payer("deploy", fee_payer);
 
     // The wallet prints progress (whole transactions, storage paths) on stdout.
     // Send it to stderr for the rest of the deploy, so stdout carries nothing
     // but the address printed at the end.
     let quiet = StdoutToStderr::new();
 
-    let mut wallet_core = WalletCore::from_env().unwrap_or_else(|e| {
-        eprintln!("❌ Failed to initialize wallet: {:?}", e);
-        eprintln!("   Set LEE_WALLET_HOME_DIR environment variable");
-        process::exit(1);
-    });
-
-    // Create the accounts and save them before uploading anything: once a segment
-    // lands it is claimed for good, and its key has to survive a failed deploy.
+    let mut wallet_core = open_wallet();
     let (header, _) = wallet_core.create_new_account_public(None);
-    let segments: Vec<AccountId> = (0..n_segments)
-        .map(|_| wallet_core.create_new_account_public(None).0)
-        .collect();
-    wallet_core.store_persistent_data().unwrap_or_else(|e| {
-        eprintln!("❌ Failed to save the new accounts to the wallet: {:?}", e);
-        process::exit(1);
-    });
+    let segments = new_segments(&mut wallet_core, n_segments);
 
     eprintln!(
         "📦 Deploying {} ({} bytes, {} segment{}), fee payer {}",
         binary.display(),
         bytes.len(),
         n_segments,
-        if n_segments == 1 { "" } else { "s" },
+        plural(n_segments),
         payer
     );
     eprintln!("   header account: {}", header);
@@ -116,15 +159,177 @@ pub async fn deploy_command(binary: &Path, fee_payer: Option<&str>, immutable: b
     let address = ProgramLoader(&wallet_core)
         .deploy(header, &segments, bytes, immutable, Some(payer))
         .await
-        .unwrap_or_else(|e| {
-            eprintln!("❌ Deploy failed: {:?}", e);
-            process::exit(1);
-        });
+        .unwrap_or_else(|e| fail(format!("Deploy failed: {e:?}")));
 
     drop(quiet);
     eprintln!("✅ Program deployed. Address it with --program {address},");
     eprintln!("   or add `address = \"{address}\"` to its entry in spel.toml.");
     println!("{address}");
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// Why the header at `program` can't be rewritten by this wallet, if it can't: it's immutable,
+/// or the wallet doesn't hold its key (the program was deployed from another wallet).
+fn rewrite_refusal(program: AccountId, header: &ProgramHeader, holds_key: bool) -> Option<String> {
+    if header.immutable {
+        return Some(format!(
+            "program {program} is immutable: its code can't change"
+        ));
+    }
+    if !holds_key {
+        return Some(format!(
+            "this wallet doesn't hold the key of program {program}'s header, which has to sign: \
+             only the wallet that deployed it can change it"
+        ));
+    }
+    None
+}
+
+/// Why uploading `new_image` over a header holding `current` is pointless, if it is.
+fn same_code(current: &ProgramId, new_image: &ProgramId, immutable: bool) -> Option<String> {
+    (current == new_image).then(|| {
+        let instead = if immutable {
+            "; to make it immutable as it is, run `spel finalize`"
+        } else {
+            ""
+        };
+        format!(
+            "the binary is the code already deployed (ImageID {}){instead}",
+            image_hex(current)
+        )
+    })
+}
+
+/// The header at `program`, refused unless this wallet can rewrite it.
+async fn rewritable_header(wallet: &Wallet, program: AccountId) -> ProgramHeader {
+    let header = program_header(wallet, program)
+        .await
+        .unwrap_or_else(|e| fail(e));
+    let holds_key = wallet.get_account_public_signing_key(program).is_some();
+    if let Some(refusal) = rewrite_refusal(program, &header, holds_key) {
+        fail(refusal);
+    }
+    header
+}
+
+fn program_address(command: &str, program: Option<&str>, usage: &str) -> AccountId {
+    let Some(raw) = program else {
+        eprintln!("❌ spel {command} needs the program: --program <NAME|ADDRESS>, or a spel.toml");
+        eprintln!("   program with an `address`.");
+        eprintln!("   {usage}");
+        process::exit(1);
+    };
+    AccountId::new(decode_bytes_32(raw).unwrap_or_else(|e| fail(format!("program '{raw}': {e}"))))
+}
+
+/// Upload `binary` as the new code of the deployed `program`, keeping its address.
+///
+/// Before paying for anything, the header is checked: it must exist, be mutable, and its key be
+/// in this wallet; and the binary must differ from the deployed code.
+pub async fn upgrade_command(
+    binary: &Path,
+    program: Option<&str>,
+    fee_payer: Option<&str>,
+    immutable: bool,
+) {
+    let program = program_address("upgrade", program, UPGRADE_USAGE);
+    let (bytes, n_segments) = read_binary(binary);
+    let new_image = Program::new(bytes.clone().into())
+        .unwrap_or_else(|e| {
+            fail(format!(
+                "{} is not a program binary: {e:?}",
+                binary.display()
+            ))
+        })
+        .id();
+    let payer = payer("upgrade", fee_payer);
+
+    let quiet = StdoutToStderr::new();
+    let mut wallet_core = open_wallet();
+    let header = rewritable_header(&wallet_core, program).await;
+    if let Some(refusal) = same_code(&header.image_id, &new_image, immutable) {
+        fail(refusal);
+    }
+    let segments = new_segments(&mut wallet_core, n_segments);
+
+    eprintln!(
+        "📦 Upgrading program {program} with {} ({} bytes, {} segment{}), fee payer {payer}",
+        binary.display(),
+        bytes.len(),
+        n_segments,
+        plural(n_segments),
+    );
+    eprintln!(
+        "   ImageID {} → {}",
+        image_hex(&header.image_id),
+        image_hex(&new_image)
+    );
+
+    ProgramLoader(&wallet_core)
+        .update(program, &segments, bytes, immutable, Some(payer))
+        .await
+        .unwrap_or_else(|e| fail(format!("Upgrade failed: {e:?}")));
+    let after = program_header(&wallet_core, program)
+        .await
+        .unwrap_or_else(|e| fail(e));
+    if after.image_id != new_image {
+        fail(format!(
+            "program {program} still runs ImageID {} after the upgrade",
+            image_hex(&after.image_id)
+        ));
+    }
+
+    drop(quiet);
+    eprintln!("✅ Program {program} upgraded; its address is unchanged.");
+    if immutable {
+        eprintln!("   It is now immutable: it can't be upgraded again.");
+    }
+    eprintln!("   Group private PDAs derived from now on use the new ImageID: one derived");
+    eprintln!("   afresh gets another address; those already registered keep working.");
+    println!("{program}");
+}
+
+/// Make the deployed `program` immutable, keeping its code.
+pub async fn finalize_command(program: Option<&str>, fee_payer: Option<&str>) {
+    let program = program_address("finalize", program, FINALIZE_USAGE);
+    let payer = payer("finalize", fee_payer);
+
+    let quiet = StdoutToStderr::new();
+    let wallet_core = open_wallet();
+    let header = rewritable_header(&wallet_core, program).await;
+    eprintln!(
+        "🔒 Making program {program} immutable (ImageID {}), fee payer {payer}",
+        image_hex(&header.image_id)
+    );
+
+    let loader = ProgramLoader(&wallet_core);
+    let tx = loader
+        .update_header(program, header.program_first_segment, true, Some(payer))
+        .await
+        .unwrap_or_else(|e| fail(format!("Finalize failed: {e:?}")));
+    wallet_core
+        .poll_transaction(tx)
+        .await
+        .unwrap_or_else(|e| fail(format!("The finalize transaction wasn't included: {e:#}")));
+    let after = program_header(&wallet_core, program)
+        .await
+        .unwrap_or_else(|e| fail(e));
+    if !after.immutable {
+        fail(format!(
+            "program {program} is still mutable after the finalize transaction"
+        ));
+    }
+
+    drop(quiet);
+    eprintln!("✅ Program {program} is immutable: it can't be upgraded any more.");
+    println!("{program}");
 }
 
 /// Points file descriptor 1 at stderr until dropped, then restores it.
@@ -192,6 +397,46 @@ mod tests {
         assert_eq!(segments_for(&packaged), 2);
         // Not a packaged binary: counted as is.
         assert_eq!(segments_for(&user_elf), 2);
+    }
+
+    const PROGRAM: AccountId = AccountId::new([7; 32]);
+
+    fn header(immutable: bool) -> ProgramHeader {
+        ProgramHeader {
+            image_id: [1; 8],
+            program_first_segment: AccountId::new([8; 32]),
+            immutable,
+        }
+    }
+
+    #[test]
+    fn a_mutable_header_whose_key_the_wallet_holds_can_be_rewritten() {
+        assert_eq!(rewrite_refusal(PROGRAM, &header(false), true), None);
+    }
+
+    #[test]
+    fn an_immutable_header_is_refused() {
+        let refusal = rewrite_refusal(PROGRAM, &header(true), true).unwrap();
+        assert!(refusal.contains("immutable"), "{refusal}");
+    }
+
+    #[test]
+    fn a_header_whose_key_is_elsewhere_is_refused() {
+        let refusal = rewrite_refusal(PROGRAM, &header(false), false).unwrap();
+        assert!(
+            refusal.contains("only the wallet that deployed it"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn the_deployed_code_is_not_uploaded_again() {
+        assert_eq!(same_code(&[1; 8], &[2; 8], false), None);
+        let refusal = same_code(&[1; 8], &[1; 8], false).unwrap();
+        assert!(refusal.contains(&image_hex(&[1; 8])), "{refusal}");
+        assert!(!refusal.contains("finalize"), "{refusal}");
+        let refusal = same_code(&[1; 8], &[1; 8], true).unwrap();
+        assert!(refusal.contains("spel finalize"), "{refusal}");
     }
 
     #[test]
