@@ -158,4 +158,6 @@ Structs and enum payloads take JSON objects; quote them for the shell.
 ### Global options vs message fields
 
 Options like `--type`, `--data`, `--program` and `--idl` are read anywhere before `--`. Put the
-message after `--` so a field with one of those names isn't taken as a global option.
+message after `--` so a field with one of those names isn't taken as a global option. Without
+it, `send` and `encode` stop when one after the message name matches a field ("put `--` before
+the message name").

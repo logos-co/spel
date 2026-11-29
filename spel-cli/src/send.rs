@@ -83,6 +83,18 @@ pub struct SendFlags {
     pub globals: Vec<String>,
 }
 
+/// The send flags that take a value: what comes after one is its value, not the message name.
+pub const VALUE_FLAGS: &[&str] = &[
+    "--root",
+    "--actor",
+    "--signer",
+    "--co-signer",
+    "--export",
+    "--seal",
+    "--recover",
+    "--gas-limit",
+];
+
 /// Parse the arguments after `send`: send flags up to the message name, then the message's
 /// own `--field value` pairs. A `--` before the message name is optional.
 ///
@@ -1587,6 +1599,19 @@ mod tests {
 
     fn id(byte: u8) -> AccountId {
         AccountId::new([byte; 32])
+    }
+
+    #[test]
+    fn every_value_flag_takes_a_value() {
+        // VALUE_FLAGS tells the global parser where send's flags end; it has to match this one.
+        for flag in VALUE_FLAGS {
+            let args: Vec<String> = ["--root", "a", flag, "--", "m"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            let error = parse_send_args(&args).err().unwrap_or_default();
+            assert!(error.contains("needs a value"), "{flag}: {error}");
+        }
     }
 
     #[test]

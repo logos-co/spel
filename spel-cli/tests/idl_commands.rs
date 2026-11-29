@@ -87,3 +87,107 @@ fn a_version_one_idl_is_refused() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("not supported"), "{}", stderr(&out));
 }
+
+/// An IDL whose message has fields named like global options (`--data`, `--program`).
+fn colliding_idl(dir: &std::path::Path) -> String {
+    let path = dir.join("registry.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "version": "2",
+            "name": "registry",
+            "messages": [{"name": "SetData", "tag": 0, "fields": [
+                {"name": "data", "type": {"vec": "u8"}},
+                {"name": "program", "type": "account_id"}
+            ]}],
+            "types": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_field_named_like_a_global_option_needs_the_separator() {
+    let dir = tempfile::tempdir().unwrap();
+    let idl = colliding_idl(dir.path());
+    let program = "cd".repeat(32);
+    // Without `--`, `--data` would be the global (inspect's) option and the field missing.
+    let out = spel(&[
+        "--idl",
+        &idl,
+        "encode",
+        "set-data",
+        "--data",
+        "255",
+        "--program",
+        &program,
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("--data after the message is spel's global option"),
+        "{}",
+        stderr(&out)
+    );
+    // With it, both are the message's.
+    let out = spel(&[
+        "--idl",
+        &idl,
+        "encode",
+        "--",
+        "set-data",
+        "--data",
+        "255",
+        "--program",
+        &program,
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), format!("0001000000ff{program}"));
+}
+
+#[test]
+fn send_refuses_a_global_option_that_shadows_a_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let idl = colliding_idl(dir.path());
+    let root = format!("{}@{}", "ab".repeat(32), "cd".repeat(32));
+    let other = "ef".repeat(32);
+    // `--program` after the message would silently change the root's program.
+    let out = spel(&[
+        "--idl",
+        &idl,
+        "send",
+        "--root",
+        &root,
+        "--dry-run",
+        "set-data",
+        "--data",
+        "255",
+        "--program",
+        &other,
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("Put `--` before the message name"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_global_option_after_the_message_still_works_when_no_field_has_its_name() {
+    let to = "ab".repeat(32);
+    let out = spel(&[
+        "--idl",
+        &token_idl(),
+        "encode",
+        "transfer",
+        "--to",
+        &to,
+        "--amount",
+        "300",
+        "--fee-payer",
+        &to,
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}

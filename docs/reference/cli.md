@@ -18,7 +18,9 @@ spel [GLOBAL OPTIONS] -- <COMMAND> [ARGS]
 
 Global options may appear anywhere before `--`. Everything after `--` belongs to the command
 (for `send`, the message and its fields), so a message field never collides with a global
-option.
+option. Without `--`, a global option after the message name is still the global one; when the
+message has a field of that name (`--data`, `--program`, …), `send` and `encode` stop and ask
+for the `--` instead of taking the field as the option.
 
 ### Global options
 

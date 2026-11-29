@@ -81,6 +81,9 @@
 
 - `generate-idl` describes `PdaSeed` (as `[u8; 32]`) instead of failing on it.
 - `Vec<account_id>` message fields take comma-separated ids instead of failing to encode.
+- Without `--`, a message field named like a global option (`--data`, `--program`, `--idl`, …)
+  after the message name was taken as that option: the field went missing, or, for `--program`,
+  the call silently changed program. `send` and `encode` now stop and ask for the `--`.
 
 ## v0.7.0 (2026-09-16)
 

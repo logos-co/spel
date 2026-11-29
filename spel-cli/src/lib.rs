@@ -82,8 +82,17 @@ pub async fn run() {
     let mut binary_args: Vec<String> = Vec::new();
     let mut remaining_args: Vec<String> = vec![args[0].clone()];
     let mut i = 1;
+    // Global options after `send`'s or `encode`'s message name, which a field of that name would
+    // otherwise lose to them (checked once the message is known).
+    let message_at = message_index(&args);
+    let mut late_globals: Vec<String> = Vec::new();
 
     while i < args.len() {
+        if message_at.is_some_and(|m| i > m) {
+            if let Some(name) = global_field_name(&args[i]) {
+                late_globals.push(name);
+            }
+        }
         match args[i].as_str() {
             "--" => {
                 // Everything after `--` is passed through as instruction args
@@ -771,6 +780,12 @@ pub async fn run() {
             inspect_binaries(&remaining_args[2..], inspect_format.as_deref());
         },
         Some("send") => {
+            if let Some(message) = send::parse_send_args(&remaining_args[2..])
+                .ok()
+                .and_then(|flags| idl.message(&flags.message).cloned())
+            {
+                refuse_late_globals(&late_globals, &message);
+            }
             let programs = config_programs(config.as_ref().map(|(_, cfg)| cfg));
             send::send_command(
                 &remaining_args[2..],
@@ -794,6 +809,7 @@ pub async fn run() {
                 print_help(&idl, &binary_name);
                 process::exit(1);
             });
+            refuse_late_globals(&late_globals, message);
             let values = parse_message_args(&remaining_args[3..], message);
             match encode_message(&idl, message, &values) {
                 Ok(bytes) => println!("{}", hex::hex_encode(&bytes)),
@@ -918,6 +934,79 @@ fn sign_idl(
         )
     });
     from_config.or_else(|| explicit.map(str::to_owned))
+}
+
+/// The global options that take a value, short forms included.
+const GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "--idl",
+    "-i",
+    "--program",
+    "-p",
+    "--program-id",
+    "--type",
+    "-t",
+    "--data",
+    "-d",
+    "--format",
+    "--fee-payer",
+    "--binary",
+];
+
+/// Where `send`'s or `encode`'s message name is in the command line `args`, when it comes before
+/// any `--` (after one, nothing is a global option anyway).
+fn message_index(args: &[String]) -> Option<usize> {
+    let mut command: Option<&str> = None;
+    let mut send_value = false;
+    let mut i = 1;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        if arg == "--" {
+            return None;
+        }
+        if GLOBAL_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        match command {
+            None if !arg.starts_with('-') => command = Some(arg),
+            None => {},
+            Some("send") if send_value => send_value = false,
+            Some("send") if send::VALUE_FLAGS.contains(&arg) => send_value = true,
+            Some("send" | "encode") if !arg.starts_with('-') => return Some(i),
+            Some("send" | "encode") => {},
+            Some(_) => return None,
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The field name a long global option would be as a message field (`--fee-payer` →
+/// `fee-payer`), or `None` for anything else.
+fn global_field_name(arg: &str) -> Option<String> {
+    if arg.starts_with("--format=") {
+        return Some("format".to_owned());
+    }
+    (arg.starts_with("--") && GLOBAL_VALUE_FLAGS.contains(&arg)).then(|| arg[2..].to_owned())
+}
+
+/// Stop when a global option after the message name has the name of one of its fields: spel
+/// took it as the global option, so the field would be missing or the call would change.
+fn refuse_late_globals(late: &[String], message: &spel_framework_core::idl::IdlMessage) {
+    for name in late {
+        if message
+            .fields
+            .iter()
+            .any(|field| cli::field_flag(&field.name) == *name)
+        {
+            eprintln!(
+                "❌ --{name} after the message is spel's global option, but {} has a --{name} \
+                 field.",
+                message.name
+            );
+            eprintln!("   Put `--` before the message name; everything after it is the message's.");
+            process::exit(1);
+        }
+    }
 }
 
 /// Every spel.toml program's IDL, by its address, for decoding calls to it. An IDL that can't be
@@ -1062,4 +1151,50 @@ fn compute_pda_raw(args: &[String]) {
     let pda_seed = PdaSeed::new(combined);
     let account_id = AccountId::for_public_pda(&program_account_id, &pda_seed);
     println!("{}", account_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index(line: &str) -> Option<usize> {
+        let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
+        message_index(&args)
+    }
+
+    #[test]
+    fn the_message_name_comes_after_sends_flags_and_their_values() {
+        assert_eq!(
+            index("spel send --root a --signer b increment --by 2"),
+            Some(6)
+        );
+        assert_eq!(
+            index("spel --program token send --root a --dry-run increment"),
+            Some(7)
+        );
+        // A global option's value is not the command or the message.
+        assert_eq!(index("spel send --fee-payer p --root a increment"), Some(6));
+        assert_eq!(index("spel --idl x.json encode transfer --to t"), Some(4));
+    }
+
+    #[test]
+    fn there_is_none_after_a_separator_or_for_other_commands() {
+        assert_eq!(index("spel send --root a -- increment --data 1"), None);
+        assert_eq!(index("spel inspect alice --data 00"), None);
+        assert_eq!(index("spel send --root a"), None);
+    }
+
+    #[test]
+    fn long_global_options_name_a_field() {
+        assert_eq!(
+            global_field_name("--fee-payer").as_deref(),
+            Some("fee-payer")
+        );
+        assert_eq!(
+            global_field_name("--format=json").as_deref(),
+            Some("format")
+        );
+        assert_eq!(global_field_name("-p"), None);
+        assert_eq!(global_field_name("--root"), None);
+    }
 }
