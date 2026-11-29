@@ -30,7 +30,7 @@ option.
 | `--binary <FILE>` | a program's binary (the R0BF `.bin`), repeatable. A private call uses each one whose ImageID matches a program it runs, instead of loading that program from the chain. `deploy` takes one, which overrides the `spel.toml` `binary` |
 | `-t, --type <TYPE>` | `inspect`: decode as this IDL type instead of the state type |
 | `-d, --data <HEX>` | `inspect`: decode these bytes offline instead of fetching |
-| `--format <text\|hex\|json>` | `program-id` and `program-info` (`text`/`json`) output format |
+| `--format <text\|hex\|json>` | `program-id` output format; `program-info` and `tx` take `text`/`json` |
 
 ### Wallet
 
@@ -360,7 +360,8 @@ Included in block 356. Changed:
 | `2` | nothing changed: refused in simulation (not sent; the reason is printed), reverted after inclusion (private calls; the fee is charged), or it was included and changed no declared actor (a no-op, like a second `initialize-holding`) |
 | `1` | not sent or not included: bad arguments, unknown message or field, unresolvable account or program, a signer without a key in the wallet, an IDL that doesn't match the root's program, a wallet error, or a timeout |
 
-stdout carries only the transaction hash; the guardrail, progress and diff go to stderr.
+stdout carries only the transaction hash; the guardrail, progress and diff go to stderr. [`spel tx
+HASH`](#tx) looks the transaction up later.
 
 ### Dry run
 
@@ -408,6 +409,56 @@ elif [ $? -eq 2 ]; then
   echo "refused or a no-op: nothing changed"
 fi
 ```
+
+---
+
+## `tx`
+
+```bash
+spel tx <HASH> [--wait] [--format text|json]
+```
+
+Looks up a transaction by its hash (what `send`, `submit`, `transfer` and the loader commands
+print) and shows what it did:
+
+```text
+$ spel tx 3f9c…e2a1
+tx        3f9c…e2a1
+status    applied in block 356 (Bedrock: Pending)
+kind      public
+call      (alice (J3q2…), token)
+message   Transfer {"amount":"300","to":"rdey…"} (the token IDL)
+actors
+          (alice (J3q2…), token), authorized
+          (rdey…, token)
+signers
+          alice (J3q2…) (nonce 4)
+fee       paid by alice (J3q2…), at most 2100 (gas limit 300, tip 0)
+```
+
+- **Status:** `applied`, or `reverted`: included and charged its fee, with nothing else applied.
+  The Bedrock status is the block's settlement on the base layer.
+- **The call** is decoded through the IDL of the `spel.toml` program it calls, else `--idl`
+  (refused when it names another `spel.toml` program, as in [`send`](#send)); without one the
+  message is shown as hex.
+- **A privacy-preserving transaction** shows what its proof makes public: its public root call,
+  if it starts with one (a private call shows none), its public actors and signers, and how many
+  private actions, sealed messages, recovery bindings and boundary crossings it carries. Their
+  contents are encrypted.
+- **`--wait`** waits for a transaction that isn't included yet; without it, one that isn't in a
+  block fails.
+
+`--format json` prints an object with `hash`, `block`, `status`, `bedrock`, `kind` (`public` or
+`private`), `root` (`account`, `label`, `program`, `program_name`, `message_hex`, and `message`:
+`name`, `fields` and `idl`, or `error`, or `null`), `actors`, `signers` (with `nonce`), `fee`
+(`account`, `max_fee`, `gas_limit`, `tip`; for a private transaction `refund_to`), and `private`
+(the counts, or `null`).
+
+| exit | meaning |
+| --- | --- |
+| `0` | included and applied |
+| `2` | included but reverted |
+| `1` | not in any block (not included yet, or unknown to this sequencer), or an error |
 
 ---
 

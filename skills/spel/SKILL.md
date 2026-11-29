@@ -1,6 +1,6 @@
 ---
 name: spel
-description: "Use the SPEL CLI (logos-co/spel) with programs on LEZ's actor model. Use when: (1) generating an IDL from a program's core crate (`spel generate-idl`), (2) sending messages to actors (`spel send`: --root, --actor, --signer, access lists, dry runs), (3) reading or decoding actor state (`spel inspect ACCOUNT@PROGRAM`), (4) deploying, upgrading or finalizing a program (`spel deploy`, `spel upgrade`, `spel finalize`) or computing PDAs, (5) writing spel.toml, scripting spel against a sequencer, or interpreting its exit codes, or (6) any mention of spel, spel.toml, IDL v2, or spel-framework-core. Not for writing the program itself: actor programs are written against lee_core directly."
+description: "Use the SPEL CLI (logos-co/spel) with programs on LEZ's actor model. Use when: (1) generating an IDL from a program's core crate (`spel generate-idl`), (2) sending messages to actors (`spel send`: --root, --actor, --signer, access lists, dry runs), (3) reading or decoding actor state (`spel inspect ACCOUNT@PROGRAM`) or looking up a transaction (`spel tx HASH`), (4) deploying, upgrading or finalizing a program (`spel deploy`, `spel upgrade`, `spel finalize`) or computing PDAs, (5) writing spel.toml, scripting spel against a sequencer, or interpreting its exit codes, or (6) any mention of spel, spel.toml, IDL v2, or spel-framework-core. Not for writing the program itself: actor programs are written against lee_core directly."
 ---
 
 # SPEL

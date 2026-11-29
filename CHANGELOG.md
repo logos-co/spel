@@ -6,6 +6,10 @@
   (LEZ's `UpdateHeader`); `--immutable` locks it. **`spel finalize`** makes a program immutable
   without changing its code. Both check, before anything is paid, that the program is mutable
   and that this wallet holds its header's key, and `upgrade` refuses the code already deployed.
+- **`spel tx HASH`** looks a transaction up: its block, whether it applied or reverted (exit
+  `0`/`2`), and its call decoded through the called program's IDL, with actors, signers and fee;
+  for a privacy-preserving one, what its proof makes public. `--wait` waits for inclusion;
+  `--format json` for scripts.
 - **`spel deploy` records the address in `spel.toml`**, in the entry whose `binary` it deployed
   (`--program` picks one when several share it), keeping comments and layout; `--no-save` skips
   it. `make deploy` in a scaffold now just runs `spel deploy`: its `sed` rewrote the first

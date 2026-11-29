@@ -26,6 +26,7 @@ pub mod private_cmds;
 pub mod program_info;
 pub mod send;
 pub mod serialize;
+pub mod tx;
 
 use cli::{encode_message, parse_message_args, print_help};
 use config::SpelConfig;
@@ -532,6 +533,54 @@ pub async fn run() {
                 .await;
                 return;
             },
+            "tx" => {
+                let json = match inspect_format.as_deref() {
+                    None | Some("text") => false,
+                    Some("json") => true,
+                    Some(other) => {
+                        eprintln!("❌ --format: unknown format '{other}'. Expected: text, json");
+                        process::exit(1);
+                    },
+                };
+                let mut hash: Option<String> = None;
+                let mut wait = false;
+                for arg in &remaining_args[2..] {
+                    match arg.as_str() {
+                        "-h" | "--help" => {
+                            println!("{}", tx::USAGE);
+                            println!();
+                            println!("{}", tx::HELP);
+                            return;
+                        },
+                        "--wait" => wait = true,
+                        s if s.starts_with('-') && !s.starts_with("0x") => {
+                            eprintln!("❌ spel tx: unknown option '{s}'");
+                            eprintln!("   {}", tx::USAGE);
+                            process::exit(1);
+                        },
+                        s if hash.is_none() => hash = Some(s.to_owned()),
+                        s => {
+                            eprintln!("❌ spel tx takes one hash, got another: '{s}'");
+                            process::exit(1);
+                        },
+                    }
+                }
+                let hash = hash.unwrap_or_else(|| {
+                    eprintln!("{}", tx::USAGE);
+                    process::exit(1);
+                });
+                let hash = tx::parse_hash(&hash).unwrap_or_else(|e| {
+                    eprintln!("❌ {e}");
+                    process::exit(1);
+                });
+                let idls = tx::Idls {
+                    by_program: config_idls(config.as_ref()),
+                    explicit: idl_explicit.then(|| load_idl(&idl_path)),
+                };
+                let programs = config_programs(config.as_ref().map(|(_, cfg)| cfg));
+                tx::tx_command(hash, wait, json, &idls, programs).await;
+                return;
+            },
             "sign" | "submit" => {
                 let rest = &remaining_args[2..];
                 if rest.iter().any(|a| a == "-h" || a == "--help") {
@@ -666,6 +715,9 @@ pub async fn run() {
         eprintln!("  upgrade [BINARY] --fee-payer <ADDRESS> Upload new code to the --program, same address");
         eprintln!("  finalize --fee-payer <ADDRESS>         Make the --program immutable");
         eprintln!("  program-info [<NAME|ADDRESS>] [--verify [BINARY]]  What is deployed, who can upgrade it");
+        eprintln!(
+            "  tx <HASH> [--wait]       Look up a transaction: block, status, decoded message"
+        );
         eprintln!(
             "  program-id <FILE> [FILE...]  Extract ProgramId from program .bin (R0BF) binary(ies)"
         );
@@ -866,6 +918,43 @@ fn sign_idl(
         )
     });
     from_config.or_else(|| explicit.map(str::to_owned))
+}
+
+/// Every spel.toml program's IDL, by its address, for decoding calls to it. An IDL that can't be
+/// read is left out, with a warning.
+fn config_idls(
+    config: Option<&(std::path::PathBuf, SpelConfig)>,
+) -> Vec<(lee::AccountId, SpelIdl)> {
+    let Some((path, cfg)) = config else {
+        return Vec::new();
+    };
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let named = cfg
+        .programs
+        .iter()
+        .flatten()
+        .map(|(name, program)| (format!("[programs.{name}]"), program));
+    let single = cfg
+        .program
+        .iter()
+        .map(|program| ("[program]".to_owned(), program));
+    named
+        .chain(single)
+        .filter_map(|(name, program)| {
+            let address = hex::decode_bytes_32(program.address.as_deref()?).ok()?;
+            let idl_path = dir.join(program.idl.as_ref()?);
+            let idl = fs::read_to_string(&idl_path)
+                .map_err(|e| e.to_string())
+                .and_then(|json| SpelIdl::from_json(&json));
+            match idl {
+                Ok(idl) => Some((lee::AccountId::new(address), idl)),
+                Err(e) => {
+                    eprintln!("⚠️  spel.toml {name} IDL {}: {e}", idl_path.display());
+                    None
+                },
+            }
+        })
+        .collect()
 }
 
 /// Every spel.toml program's `binary`, resolved against the file's directory.

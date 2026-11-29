@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end smoke test: `spel init` → guest build → IDL → deploy → public and private sends →
-# program-info → upgrade → finalize, against a local standalone sequencer.
+# tx lookups → program-info → upgrade → finalize, against a local standalone sequencer.
 #
 # Usage: LEZ_DIR=<logos-execution-zone checkout> scripts/smoke-test.sh [WORK_DIR]
 #
@@ -66,6 +66,37 @@ send 0 private-increment send --root carol --signer carol -- increment --by 7
 count_is "carol@$PROGRAM" 7
 send 2 private-unsigned send --root carol -- increment --by 1
 count_is "carol@$PROGRAM" 7
+
+# ─── Transactions ─────────────────────────────────────────────────────────
+
+log "Transactions..."
+# send prints the hash on stdout, its own line in the step's log.
+tx_hash() {
+    grep -E '^[0-9a-f]{64}$' "$LOG_DIR/$1.log" | tail -1
+}
+# Expect `spel tx HASH --format json` to satisfy $2 (a Python expression on `tx`).
+tx_is() {
+    local hash="$1" check="$2"
+    "$SPEL_BIN" tx "$hash" --format json > "$LOG_DIR/tx.log" 2>&1 \
+        || { cat "$LOG_DIR/tx.log" >&2; fail "spel tx $hash failed"; }
+    python3 -c 'import json, sys; tx = json.load(open(sys.argv[1])); sys.exit(not eval(sys.argv[2]))' \
+        "$LOG_DIR/tx.log" "$check" || fail "spel tx $hash: expected $check (see $LOG_DIR/tx.log)"
+}
+PUBLIC_TX="$(tx_hash public-increment)"
+[ -n "$PUBLIC_TX" ] || fail "no hash in $LOG_DIR/public-increment.log"
+tx_is "$PUBLIC_TX" "tx['status'] == 'applied' and tx['kind'] == 'public' \
+    and tx['root']['message']['name'] == 'Increment' and tx['root']['message']['fields']['by'] == '2' \
+    and tx['root']['label'] == 'alice' and tx['signers'][0]['label'] == 'alice' \
+    and tx['fee']['account'] == '$FEE_PAYER'"
+step tx-text "$SPEL_BIN" tx "$PUBLIC_TX"
+grep -q "applied in block" "$LOG_DIR/tx-text.log" || fail "tx: no status line (see $LOG_DIR/tx-text.log)"
+PRIVATE_TX="$(tx_hash private-increment)"
+[ -n "$PRIVATE_TX" ] || fail "no hash in $LOG_DIR/private-increment.log"
+tx_is "$PRIVATE_TX" "tx['status'] == 'applied' and tx['kind'] == 'private' \
+    and tx['private']['actions'] >= 1"
+expect_exit tx-unknown 1 "$SPEL_BIN" tx "$(printf '0%.0s' $(seq 64))"
+grep -q "isn't in any block" "$LOG_DIR/tx-unknown.log" \
+    || fail "tx-unknown: wrong reason (see $LOG_DIR/tx-unknown.log)"
 
 # ─── Upgrade ──────────────────────────────────────────────────────────────
 

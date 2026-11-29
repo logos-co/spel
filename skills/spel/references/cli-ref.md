@@ -142,6 +142,15 @@ A counter: `<snake>_core` (markers behind feature `idl`), `<snake>_program` (han
 tests), `guest/` (risc0, Docker build), spel.toml, Makefile (`build`, `idl`, `deploy`, `test`).
 Defaults: LEZ `v0.4.0-rc3`, spel-attrs at this spel's commit.
 
+### tx
+
+```bash
+spel tx <HASH> [--wait] [--format json]   # block, applied/reverted (exit 0/2; 1 not found), decoded call
+```
+
+A private transaction shows its public part only (public root call if any, public actors,
+signers) and counts of private actions, sealed messages, recovery bindings, crossings.
+
 ### deploy, upgrade, finalize, program-info, program-id, pda, idl
 
 ```bash
