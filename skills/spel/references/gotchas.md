@@ -10,10 +10,17 @@ Lessons from using SPEL against LEZ's actor model. Read before scripting or debu
 
 The wallet simulates every send. A transaction that would be refused, by the program or by
 LEZ's rules, isn't sent (it would still pay its fee): `spel send` prints `Refused in
-simulation, so not sent: <reason>` and exits `2`. A transaction that is sent and included but
-changes no declared actor also exits `2`: a legitimate no-op (a second `initialize-holding`),
-or a refusal the simulation didn't foresee because state changed before inclusion. Scripts must
-check the exit code; "included in block N" alone means nothing.
+simulation, so not sent: <reason>` and exits `2`. A transaction that is sent and included also
+exits `2` when it reverted (state changed between simulation and inclusion: the fee is charged,
+nothing else applies) or changed no declared actor (a legitimate no-op, a second
+`initialize-holding`). Scripts must check the exit code; "included in block N" alone means
+nothing. A private call whose wallet sync fails after inclusion exits `0` without showing what
+changed: run `wallet account sync-private`, then `spel inspect`.
+
+### Look a transaction up with `spel tx`
+
+`spel tx <HASH>` says applied (`0`) or reverted (`2`) and decodes the root call. Right after
+submitting it may not be in a block yet: that's exit `1` unless `--wait`.
 
 ### Why was it refused?
 
@@ -60,15 +67,16 @@ account has actors under several programs.
 
 ### Signers are never inferred
 
-A missing signer fails in the program (silently, exit `2`); an extra one lends authority. `send`
-refuses a `--signer` whose key the wallet lacks before sending.
+A missing signer fails in the program (refused in simulation, exit `2`); an extra one lends
+authority. `send` refuses a `--signer` whose key the wallet lacks before sending.
 
 ### The fee payer can be anyone in the wallet
 
 `--fee-payer` may be outside the access list, but the wallet must hold its key. A private call's
 payer is an owned private account; without a private `--signer` or `--fee-payer`, the wallet
 picks one of its own. Accounts created by `spel deploy` (headers, segments) are in the wallet
-but hold nothing.
+but hold nothing. `deploy`, `upgrade` and `finalize` read `--fee-payer` as an account id: a
+wallet label is refused there (`send` takes labels).
 
 ## Programs and IDLs
 
@@ -77,11 +85,20 @@ but hold nothing.
 `spel deploy` prints the header account; that is the program id for `--program`, `@PROGRAM`,
 spel.toml and PDA derivation. `spel program-id` prints the ImageID, which only identifies the
 code. Every deploy gets a new address, which `spel deploy` records in the spel.toml entry whose
-`binary` it deployed (none matching: nothing written; `--no-save`: left alone). Don't mix ids
-across deployments.
+`binary` it deployed, replacing the old `address` (none matching: nothing written; several:
+`--program` picks, else nothing written; `--no-save`: left alone). Don't mix ids across
+deployments. `spel upgrade` keeps the address, so spel.toml stays as it is.
 To change a deployed program's code and keep its address and state, `spel upgrade` it; the
 header's key signs, so only the wallet that deployed it can, and not once it's immutable
-(`deploy --immutable`, `upgrade --immutable`, `finalize`).
+(`deploy --immutable`, `upgrade --immutable`, `finalize`). `spel program-info` says which.
+
+### An upgrade changes the ImageID
+
+The address stays, but the ImageID is the new code's. A group private PDA derived afresh after
+an upgrade gets another address (registered ones keep working). Rebuild local binaries: a
+`--binary` or spel.toml `binary` that isn't the deployed code is skipped (with a warning), and
+the program is loaded from the chain. `spel program-info NAME --verify` checks a build; put the
+program before `--verify`, whose next argument is its binary.
 
 ### Use the IDL of the program you address
 
@@ -89,6 +106,18 @@ Different programs' state layouts can decode into each other (an NFT master "dec
 token holding). `send` and `inspect` refuse an IDL whose `name` differs from the program's
 spel.toml name; with a raw program id SPEL can't check, so pass the right `--idl`.
 `inspect ACCOUNT@name` loads that program's IDL from spel.toml unless `--idl` is given.
+
+### The IDL's `name` is the spel.toml name
+
+`generate-idl` names the IDL after the core crate's package name minus `_core` (`token_core` →
+`token`; `token-core` stays `token-core`), or `--namespace`. It must equal the
+`[programs.<name>]` it's used with: `send` and `inspect` refuse a mismatch, and `--root` without
+a program finds it by that name.
+
+### `send` takes its IDL from `--idl` or `--program`
+
+`--root alice@token` sets the root's program but loads no IDL. With several spel.toml programs,
+pass `--program token` (or `--idl`); otherwise `send` stops with "need an IDL".
 
 ### Never edit an IDL by hand
 
@@ -157,7 +186,13 @@ Structs and enum payloads take JSON objects; quote them for the shell.
 
 ### Global options vs message fields
 
-Options like `--type`, `--data`, `--program` and `--idl` are read anywhere before `--`. Put the
-message after `--` so a field with one of those names isn't taken as a global option. Without
-it, `send` and `encode` stop when one after the message name matches a field ("put `--` before
-the message name").
+Options like `--type`, `--data`, `--program`, `--idl`, `--fee-payer` and `--binary` are read
+anywhere before `--`. Put the message after `--` so a field with one of those names isn't taken
+as a global option. Without it, `send` and `encode` stop when one after the message name matches
+a field ("Put `--` before the message name"); one that matches no field is silently taken as the
+global option. After `--`, a global option is an unknown field.
+
+### A message named like a command
+
+`spel --idl X -- <message> --help` runs the command when the message shares its name (`transfer`,
+`inspect`, `tx`, …). `spel --idl X encode <message> --help` always shows the message.

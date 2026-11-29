@@ -5,7 +5,8 @@ Uses lez-programs' token program; any actor program with a core crate works the 
 ## 0. Prerequisites
 
 - `cargo install --path spel-cli` (from the spel repo)
-- a running LEZ sequencer; `LEE_WALLET_HOME_DIR` → a wallet with a funded account (`$PAYER`)
+- a running LEZ sequencer; `LEE_WALLET_HOME_DIR` → a wallet with a funded account (`$PAYER`, its
+  id: `deploy` doesn't take labels)
 - the guest binary (lez-programs: `make build-programs` → `target/guest/token.bin`)
 
 ## 1. Generate the IDL
@@ -16,28 +17,30 @@ spel generate-idl programs/token/core --message Message --state TokenState --eve
 ```
 
 The core crate needs no annotations. Doc comments become help text. A missing name fails.
+The IDL's `name` is `token` (crate `token_core` minus `_core`): the spel.toml name below.
 
-## 2. Deploy
-
-```bash
-ADDR=$(spel deploy target/guest/token.bin --fee-payer $PAYER)
-```
-
-`$ADDR` is the program's id from now on (not the ImageID). New deploy → new address; a spel.toml
-entry whose `binary` is the deployed file gets it written in (`--no-save` to skip).
-
-## 3. Configure
+## 2. Configure
 
 ```toml
 # spel.toml
 [programs.token]
-address = "<$ADDR>"
 idl = "artifacts/token-idl.json"
+binary = "target/guest/token.bin"
 ```
 
 ```bash
 for n in usdc alice bob; do wallet account new public --label $n; done
 ```
+
+## 3. Deploy
+
+```bash
+ADDR=$(spel --program token deploy --fee-payer $PAYER)
+```
+
+`$ADDR` is the program's id from now on (not the ImageID). spel writes it into the
+`[programs.token]` entry (the one whose `binary` was deployed; `--no-save` to skip). New deploy →
+new address; `spel --program token upgrade --fee-payer $PAYER` replaces the code at the same one.
 
 ## 4. Send
 
@@ -58,15 +61,16 @@ spel --program token send --root bob --signer bob --actor usdc -- burn --amount 
 ```
 
 Each `send` prints the access list and what each signature authorizes, then the actors that
-changed. Check the exit code: `0` changed, `2` refused (with the reason) or a no-op,
-`1` error.
+changed, and prints the transaction hash on stdout (`spel tx <hash>` shows it again). Check
+the exit code: `0` changed, `2` refused (with the reason), reverted or a no-op, `1` error.
 
 ## 5. Read
 
 ```bash
 spel inspect alice@token     # {"Holding": {"balance": "700", "definition_id": "…"}}
 spel inspect usdc@token      # {"Definition": {"name": "USDC", "total_supply": "1030", …}}
-spel inspect alice           # all programs with state on alice
+spel inspect alice@native    # {"balance": "…"}
+spel inspect alice           # one spel.toml program: same as alice@token
 ```
 
 ## 6. Preview without sending

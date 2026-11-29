@@ -1,6 +1,6 @@
 ---
 name: spel
-description: "Use the SPEL CLI (logos-co/spel) with programs on LEZ's actor model. Use when: (1) generating an IDL from a program's core crate (`spel generate-idl`), (2) sending messages to actors (`spel send`: --root, --actor, --signer, access lists, dry runs), (3) reading or decoding actor state (`spel inspect ACCOUNT@PROGRAM`) or looking up a transaction (`spel tx HASH`), (4) deploying, upgrading or finalizing a program (`spel deploy`, `spel upgrade`, `spel finalize`) or computing PDAs, (5) writing spel.toml, scripting spel against a sequencer, or interpreting its exit codes, or (6) any mention of spel, spel.toml, IDL v2, or spel-framework-core. Not for writing the program itself: actor programs are written against lee_core directly."
+description: "Use the SPEL CLI (logos-co/spel) with programs on LEZ's actor model. Use when: (1) generating an IDL from a program's core crate (`spel generate-idl`) or scaffolding one (`spel init`), (2) sending messages to actors (`spel send`: access lists, signers, dry runs), private calls (private accounts/PDAs, --seal, --recover) and multi-wallet signing (`--export`, `spel sign`, `spel submit`), (3) reading or decoding actor state (`spel inspect ACCOUNT@PROGRAM`) or looking up a transaction (`spel tx HASH`), (4) deploying, upgrading or finalizing a program and checking what is deployed (`spel deploy`, `spel upgrade`, `spel finalize`, `spel program-info`), (5) PDAs, blinded ids and native balance (`spel pda`, `spel blind`, `spel transfer`), (6) writing spel.toml, scripting spel against a sequencer, or interpreting its exit codes, or (7) any mention of spel, spel.toml, IDL v2, or spel-framework-core. Not for writing the program itself: actor programs are written against lee_core directly."
 ---
 
 # SPEL
@@ -14,8 +14,9 @@ SPEL is the client toolchain for programs on LEZ's actor model. An actor is an
   accounts that sign, and reports what changed; with a private account or a sealed credit it
   sends a **privacy-preserving transaction**, inferring the actors from the wallet's simulation;
 - **reads** an actor's state, public or private, and decodes it through the IDL;
-- **deploys** programs through LEZ's program loader, and **scaffolds** one (`spel init`, a
-  counter);
+- **deploys**, **upgrades** and **finalizes** programs through LEZ's program loader, shows what
+  is deployed (`program-info`), and **scaffolds** one (`spel init`, a counter);
+- looks up a transaction (`tx`); exports a public one for other wallets to `sign`, then `submit`s it;
 - derives and registers **private PDAs** (`pda --owner | --group --register`), blinds ids
   (`blind`), and moves native balance (`transfer`).
 
@@ -30,10 +31,14 @@ The old `#[lez_program]` guest framework and instruction calls are retired. Clie
 ## Core workflow
 
 1. **IDL:** `spel generate-idl <core-crate> --message Message --state <StateType> --events event > <name>-idl.json`
-2. **Deploy:** `ADDR=$(spel deploy <guest>.bin --fee-payer <funded-account>)`; the address is the program's id from then on.
-3. **Name it:** `spel.toml` with `[programs.<name>] address = "$ADDR"`, `idl = "<name>-idl.json"`; wallet labels for accounts.
+   (flags optional when the crate has `#[message]`/`#[state]`/`#[event]` markers). The IDL's `name` is
+   the crate's package name minus `_core` (or `--namespace`).
+2. **Name it:** `spel.toml` with `[programs.<name>]` (`<name>` = the IDL's `name`), `idl = "<name>-idl.json"`,
+   `binary = "<guest>.bin"`; wallet labels for accounts.
+3. **Deploy:** `ADDR=$(spel --program <name> deploy --fee-payer <funded-account-id>)`; prints the address
+   (the program's id from then on) and records it as that entry's `address`.
 4. **Send:** `spel --program <name> send --root <account> --signer <account> -- <message> --<field> <value>`
-5. **Read:** `spel inspect <account>@<name>`
+5. **Read:** `spel inspect <account>@<name>`; `spel tx <hash>` for what a transaction did.
 
 ## Critical rules
 
@@ -58,13 +63,17 @@ The old `#[lez_program]` guest framework and instruction calls are retired. Clie
   an owned private account the wallet picks. `keys:FILE` in an account field fills in the derived id
   only; it doesn't seal.
 - **Check the exit code.** `send`'s exit code: `0` changed, `2` nothing changed (refused in
-  simulation, so not sent, with the reason printed; or a no-op), `1` error.
+  simulation, so not sent, with the reason printed; stopped before sending; reverted on
+  inclusion, fee charged; or a no-op), `1` error. `tx`, `submit`, `transfer`: `2` reverted.
+  `program-info --verify`: `2` mismatch.
 - **A program is its address,** the header account `spel deploy` prints, not its ImageID
   (`spel program-id`). Each deploy gets a new address, recorded in the spel.toml entry whose `binary` it deployed. `spel upgrade` keeps
-  the address (new code, same state); only the deploying wallet can, until `spel finalize`.
-  `spel program-info [--verify]` shows what is deployed and whether a local build matches it.
+  the address (new code, same state); only the deploying wallet can, until `spel finalize`
+  (or `--immutable`). `spel program-info [NAME] [--verify]` shows what is deployed and whether a
+  local build matches it. `deploy`/`upgrade`/`finalize` take `--fee-payer` as an id, not a label.
 - **Regenerate, never hand-edit, the IDL.** Message tags are variant positions; message enums
   are append-only.
 - **Use a matching IDL.** `send`/`inspect` refuse an IDL whose `name` differs from the program's
-  `spel.toml` name; with a raw program id the IDL you pass is trusted.
+  `spel.toml` name; with a raw program id the IDL you pass is trusted. `send` gets its IDL from
+  `--idl`/`--program` (or the only spel.toml program), never from `--root A@NAME`.
 - `spel` needs `LEE_WALLET_HOME_DIR` (and `LEE_WALLET_PASSWORD` for an encrypted wallet).
