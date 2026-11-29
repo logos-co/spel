@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end smoke test: `spel init` → guest build → IDL → deploy → public and private sends →
-# upgrade → finalize, against a local standalone sequencer.
+# program-info → upgrade → finalize, against a local standalone sequencer.
 #
 # Usage: LEZ_DIR=<logos-execution-zone checkout> scripts/smoke-test.sh [WORK_DIR]
 #
@@ -74,10 +74,27 @@ ADDRESS="$(sed -n 's/^address = "\(.*\)"/\1/p' spel.toml)"
 BINARY="guest/target/riscv32im-risc0-zkvm-elf/docker/$PROGRAM.bin"
 OLD_IMAGE="$("$SPEL_BIN" program-id "$BINARY" --format hex)"
 
+# Expect `program-info --format json`'s field $1 (a Python expression on `info`) to be true;
+# the rest are program-info's arguments, logged as program-info.log.
+info_is() {
+    local check="$1"; shift
+    "$SPEL_BIN" program-info --format json "$@" > "$LOG_DIR/program-info.log" 2>&1 \
+        || { cat "$LOG_DIR/program-info.log" >&2; fail "program-info $* failed"; }
+    python3 -c 'import json, sys; info = json.load(open(sys.argv[1])); sys.exit(not eval(sys.argv[2]))' \
+        "$LOG_DIR/program-info.log" "$check" \
+        || fail "program-info $*: expected $check (see $LOG_DIR/program-info.log)"
+}
+info_is "info['image_id'] == '$OLD_IMAGE' and not info['immutable'] and info['upgradable_by_this_wallet'] \
+    and info['name'] == '$PROGRAM' and len(info['segments']) >= 1" --verify
+step program-info-text "$SPEL_BIN" program-info "$ADDRESS" --verify
+grep -q "is the deployed code" "$LOG_DIR/program-info-text.log" \
+    || fail "program-info: not verified (see $LOG_DIR/program-info-text.log)"
+
 # Another wallet doesn't hold the header's key: refused before anything is paid.
 e2e_wallet "$WORK_DIR/wallet-b"
 FEE_PAYER_B="$(lez_fee_payer "$WALLET_BIN")"
 [ -n "$FEE_PAYER_B" ] || fail "couldn't import the funded debug account into wallet B"
+info_is "not info['upgradable_by_this_wallet']"
 expect_exit upgrade-other-wallet 1 "$SPEL_BIN" upgrade --fee-payer "$FEE_PAYER_B"
 grep -q "only the wallet that deployed it" "$LOG_DIR/upgrade-other-wallet.log" \
     || fail "upgrade-other-wallet: wrong reason (see $LOG_DIR/upgrade-other-wallet.log)"
@@ -95,12 +112,17 @@ grep -q 'checked_add(10 \* by)' "${PROGRAM}_program/src/lib.rs" || fail "couldn'
 step guest-rebuild make build
 NEW_IMAGE="$("$SPEL_BIN" program-id "$BINARY" --format hex)"
 [ "$NEW_IMAGE" != "$OLD_IMAGE" ] || fail "the rebuilt guest has the old ImageID"
+# Not deployed yet: the local build isn't the deployed code.
+expect_exit program-info-stale 2 "$SPEL_BIN" program-info --verify
+grep -q "is not the deployed code" "$LOG_DIR/program-info-stale.log" \
+    || fail "program-info-stale: wrong verdict (see $LOG_DIR/program-info-stale.log)"
 
 "$SPEL_BIN" upgrade --fee-payer "$FEE_PAYER" > "$LOG_DIR/upgrade.out" 2> "$LOG_DIR/upgrade.log" \
     || { tail -40 "$LOG_DIR/upgrade.log" >&2; fail "upgrade failed (see $LOG_DIR/upgrade.log)"; }
 [ "$(cat "$LOG_DIR/upgrade.out")" = "$ADDRESS" ] \
     || fail "upgrade printed $(cat "$LOG_DIR/upgrade.out"), expected the unchanged address $ADDRESS"
 log "  $ADDRESS: ImageID $OLD_IMAGE → $NEW_IMAGE"
+info_is "info['image_id'] == '$NEW_IMAGE' and info['verify']['matches']" --verify
 # The state stays; the new code runs, in public and in private calls (spel.toml's binary is v2).
 send 0 upgraded-public send --root alice --signer alice --fee-payer "$FEE_PAYER" -- increment --by 1
 count_is "alice@$PROGRAM" 15
@@ -109,6 +131,7 @@ count_is "carol@$PROGRAM" 17
 
 log "Finalize..."
 step finalize "$SPEL_BIN" finalize --fee-payer "$FEE_PAYER"
+info_is "info['immutable'] and not info['upgradable_by_this_wallet'] and info['image_id'] == '$NEW_IMAGE'"
 expect_exit upgrade-immutable 1 "$SPEL_BIN" upgrade --fee-payer "$FEE_PAYER"
 grep -q "is immutable" "$LOG_DIR/upgrade-immutable.log" \
     || fail "upgrade-immutable: wrong reason (see $LOG_DIR/upgrade-immutable.log)"

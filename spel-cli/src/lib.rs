@@ -23,6 +23,7 @@ pub mod inspect;
 pub mod parse;
 pub mod private;
 pub mod private_cmds;
+pub mod program_info;
 pub mod send;
 pub mod serialize;
 
@@ -262,6 +263,114 @@ pub async fn run() {
         match cmd {
             "program-id" => {
                 inspect_binaries(&remaining_args[2..], inspect_format.as_deref());
+                return;
+            },
+            "program-info" => {
+                let json = match inspect_format.as_deref() {
+                    None | Some("text") => false,
+                    Some("json") => true,
+                    Some(other) => {
+                        eprintln!("❌ --format: unknown format '{other}'. Expected: text, json");
+                        process::exit(1);
+                    },
+                };
+                let mut target: Option<String> = None;
+                let mut verify = false;
+                let mut verify_binary: Option<String> = None;
+                let mut rest = remaining_args[2..].iter();
+                while let Some(arg) = rest.next() {
+                    match arg.as_str() {
+                        "-h" | "--help" => {
+                            println!("{}", program_info::USAGE);
+                            println!();
+                            println!("{}", program_info::HELP);
+                            return;
+                        },
+                        "--verify" => verify = true,
+                        s if s.starts_with('-') => {
+                            eprintln!("❌ spel program-info: unknown option '{s}'");
+                            eprintln!("   {}", program_info::USAGE);
+                            process::exit(1);
+                        },
+                        // The argument after --verify is its binary.
+                        s if verify && verify_binary.is_none() => {
+                            verify_binary = Some(s.to_owned())
+                        },
+                        s if target.is_none() => target = Some(s.to_owned()),
+                        s => {
+                            eprintln!("❌ spel program-info takes one program, got another: '{s}'");
+                            process::exit(1);
+                        },
+                    }
+                }
+                // A spel.toml name brings its address and binary; else an address, else the
+                // global program.
+                let (address, binary) = match target {
+                    Some(name)
+                        if config
+                            .as_ref()
+                            .is_some_and(|(_, cfg)| cfg.has_program(&name)) =>
+                    {
+                        let (path, cfg) = config.as_ref().unwrap();
+                        let prog = cfg.resolve_program(Some(&name)).unwrap_or_else(|e| {
+                            eprintln!("❌ {e}");
+                            process::exit(1);
+                        });
+                        let binary = prog
+                            .binary
+                            .as_ref()
+                            .map(|b| path.parent().unwrap().join(b).to_string_lossy().to_string());
+                        let address = prog.address.clone().unwrap_or_else(|| {
+                            eprintln!(
+                                "❌ spel.toml program '{name}' has no `address`: deploy it first"
+                            );
+                            process::exit(1);
+                        });
+                        (address, binary_args.first().cloned().or(binary))
+                    },
+                    Some(address) => (address, binary_args.first().cloned()),
+                    None => (
+                        program_address.clone().unwrap_or_else(|| {
+                            eprintln!(
+                                "❌ spel program-info needs a program: NAME|ADDRESS, --program,"
+                            );
+                            eprintln!("   or a spel.toml program with an `address`.");
+                            eprintln!("   {}", program_info::USAGE);
+                            process::exit(1);
+                        }),
+                        program_path.clone(),
+                    ),
+                };
+                let address =
+                    lee::AccountId::new(hex::decode_bytes_32(&address).unwrap_or_else(|e| {
+                        eprintln!("❌ program '{address}': {e}");
+                        process::exit(1);
+                    }));
+                let name = config_programs(config.as_ref().map(|(_, cfg)| cfg))
+                    .into_iter()
+                    .find(|(_, id)| *id == address)
+                    .map(|(name, _)| name);
+                // An address with a spel.toml entry verifies against that entry's binary.
+                let binary = binary.or_else(|| {
+                    let (path, cfg) = config.as_ref()?;
+                    let prog = cfg.resolve_program(Some(name.as_deref()?)).ok()?;
+                    let binary = prog.binary.as_ref()?;
+                    Some(path.parent()?.join(binary).to_string_lossy().to_string())
+                });
+                let verify = verify.then(|| {
+                    verify_binary.or(binary).unwrap_or_else(|| {
+                        eprintln!("❌ --verify needs a binary: --verify BINARY, --binary, or the");
+                        eprintln!("   program's spel.toml `binary`.");
+                        process::exit(1);
+                    })
+                });
+                program_info::program_info_command(
+                    address,
+                    name,
+                    verify.as_deref().map(std::path::Path::new),
+                    json,
+                )
+                .await;
                 return;
             },
             "inspect" => {
@@ -542,6 +651,7 @@ pub async fn run() {
         eprintln!("  deploy [BINARY] --fee-payer <ADDRESS>  Deploy a program, print its address");
         eprintln!("  upgrade [BINARY] --fee-payer <ADDRESS> Upload new code to the --program, same address");
         eprintln!("  finalize --fee-payer <ADDRESS>         Make the --program immutable");
+        eprintln!("  program-info [<NAME|ADDRESS>] [--verify [BINARY]]  What is deployed, who can upgrade it");
         eprintln!(
             "  program-id <FILE> [FILE...]  Extract ProgramId from program .bin (R0BF) binary(ies)"
         );

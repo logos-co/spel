@@ -53,7 +53,7 @@ pub fn segment_count(len: usize) -> usize {
 }
 
 /// An ImageID as `program-id --format hex` prints it: its words' little-endian bytes.
-fn image_hex(id: &ProgramId) -> String {
+pub(crate) fn image_hex(id: &ProgramId) -> String {
     let bytes: Vec<u8> = id.iter().flat_map(|w| w.to_le_bytes()).collect();
     hex_encode(&bytes)
 }

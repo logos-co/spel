@@ -62,6 +62,7 @@ The old `#[lez_program]` guest framework and instruction calls are retired. Clie
 - **A program is its address,** the header account `spel deploy` prints, not its ImageID
   (`spel program-id`). Each deploy gets a new address; update `spel.toml`. `spel upgrade` keeps
   the address (new code, same state); only the deploying wallet can, until `spel finalize`.
+  `spel program-info [--verify]` shows what is deployed and whether a local build matches it.
 - **Regenerate, never hand-edit, the IDL.** Message tags are variant positions; message enums
   are append-only.
 - **Use a matching IDL.** `send`/`inspect` refuse an IDL whose `name` differs from the program's

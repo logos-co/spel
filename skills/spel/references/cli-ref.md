@@ -142,13 +142,14 @@ A counter: `<snake>_core` (markers behind feature `idl`), `<snake>_program` (han
 tests), `guest/` (risc0, Docker build), spel.toml, Makefile (`build`, `idl`, `deploy`, `test`).
 Defaults: LEZ `v0.4.0-rc3`, spel-attrs at this spel's commit.
 
-### deploy, upgrade, finalize, program-id, pda, idl
+### deploy, upgrade, finalize, program-info, program-id, pda, idl
 
 ```bash
 ADDR=$(spel deploy target/guest/token.bin --fee-payer <funded> [--immutable])
 spel --program token upgrade [BINARY] --fee-payer <funded> [--immutable]   # new code, same address
 spel --program token finalize --fee-payer <funded>          # immutable, code unchanged
 spel program-id target/guest/token.bin --format hex        # ImageID, not the address
+spel program-info token [--verify [BIN]] [--format json]   # deployed ImageID, segments, mutable, upgradable here; verify exits 2 on mismatch
 spel --program <ADDRESS> pda vault <64-hex-seed>           # public PDA from raw seeds
 spel -p <P> pda account:seat --owner seat --register --label treasury       # private PDA, owner's keys
 spel -p <P> pda 0x<seed> --group g1 --register --label vault                # private PDA, a group's keys

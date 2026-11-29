@@ -6,6 +6,9 @@
   (LEZ's `UpdateHeader`); `--immutable` locks it. **`spel finalize`** makes a program immutable
   without changing its code. Both check, before anything is paid, that the program is mutable
   and that this wallet holds its header's key, and `upgrade` refuses the code already deployed.
+- **`spel program-info`** shows what is deployed at a program's address: ImageID, segments,
+  whether it is immutable and whether this wallet can upgrade it. `--verify` compares a local
+  build's ImageID and exits `2` on a mismatch; `--format json` for scripts.
 - **Private calls.** `spel send` sends a privacy-preserving transaction when an actor's account
   is private (`Private/<id>`, a private label, or an id the wallet witnesses privately), or when
   it has a `--seal DEST` / `--recover DEST` credit. The programs it runs, the root's and every

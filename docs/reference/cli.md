@@ -30,7 +30,7 @@ option.
 | `--binary <FILE>` | a program's binary (the R0BF `.bin`), repeatable. A private call uses each one whose ImageID matches a program it runs, instead of loading that program from the chain. `deploy` takes one, which overrides the `spel.toml` `binary` |
 | `-t, --type <TYPE>` | `inspect`: decode as this IDL type instead of the state type |
 | `-d, --data <HEX>` | `inspect`: decode these bytes offline instead of fetching |
-| `--format <text\|hex\|json>` | `program-id` output format |
+| `--format <text\|hex\|json>` | `program-id` and `program-info` (`text`/`json`) output format |
 
 ### Wallet
 
@@ -609,6 +609,37 @@ spel [--program <NAME|ADDRESS>] finalize --fee-payer <ACCOUNT>
 Makes a deployed program immutable without changing its code: the header is rewritten with
 its current segment chain and `immutable` set. No upgrade is possible afterwards. The same
 checks as `upgrade` apply (a mutable program, its header key in this wallet).
+
+---
+
+## `program-info`
+
+```bash
+spel program-info [<NAME|ADDRESS>] [--verify [BINARY]] [--format text|json]
+```
+
+Shows what is deployed at a program's address: its ImageID, whether it is immutable, its
+bytecode segments, and whether this wallet holds the header's key, which [`upgrade`](#upgrade)
+and [`finalize`](#finalize) need. The program is `NAME|ADDRESS` (a `spel.toml` name or an
+address), else `--program`, else the `spel.toml` program.
+
+```text
+$ spel program-info counter --verify
+program   5bXusXMi76XfVMKkWaeXFitczwbCp6zy3waFRVFNmDdz (counter)
+ImageID   d9df97df07409630a8b431eef43ec7cae8d2adb39b54253b51587b6b61faa1ea
+code      155948 bytes in 2 segments
+          SaD1gvMpUyMSc17hXw78qfa4dV1xCCr9QpCz6ZNuj9U (98304 bytes)
+          5Q1QMGg4uhxi69r9YczhAeLSMrSnMyk7PtwPCwjRuN8x (57644 bytes)
+upgrades  mutable; this wallet holds the header's key
+verify    ✅ guest/target/riscv32im-risc0-zkvm-elf/docker/counter.bin is the deployed code
+```
+
+`--verify` compares the deployed ImageID with a local binary's: `BINARY`, else `--binary`, else
+the `binary` of the `spel.toml` program at that address. It exits `2` when they differ: a stale
+build, or one that hasn't been upgraded to yet. `--format json` prints the same as an object
+(`address`, `name`, `image_id`, `immutable`, `segments` with each one's `account` and `bytes`,
+`bytecode_bytes`, `upgradable_by_this_wallet`, and `verify` with `binary`, `image_id` and
+`matches`, or `null`).
 
 ---
 
