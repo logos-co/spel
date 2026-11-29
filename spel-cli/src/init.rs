@@ -179,7 +179,7 @@ resolver = "2"
                 r#"# {project}: a spel project. Paths are relative to this file.
 #
 # `address` is the program's header account, which `spel deploy` prints. It isn't derivable
-# from the binary, and every deploy creates a new one; `make deploy` records it here.
+# from the binary, and every deploy creates a new one; `spel deploy` records it here.
 
 [programs.{snake}]
 # address = ""
@@ -216,11 +216,9 @@ idl: ## Generate the IDL from the core crate (spel.toml names everything)
 	$(SPEL) generate-idl > {snake}-idl.json
 	@echo "✅ {snake}-idl.json"
 
-deploy: ## Deploy the guest and record its address in spel.toml
+deploy: ## Deploy the guest; spel deploy records its address in spel.toml
 	@test -n "$(FEE_PAYER)" || {{ echo "make deploy FEE_PAYER=<funded wallet account>"; exit 1; }}
-	@ADDR=$$($(SPEL) deploy --fee-payer $(FEE_PAYER)) && \
-	  sed -i.bak -E 's|^#? *address *=.*|address = "'"$$ADDR"'"|' spel.toml && rm -f spel.toml.bak && \
-	  echo "✅ deployed at $$ADDR (recorded in spel.toml)"
+	$(SPEL) deploy --fee-payer $(FEE_PAYER)
 
 test: ## Run the handler's unit tests
 	cargo test

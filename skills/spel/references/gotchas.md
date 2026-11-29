@@ -76,7 +76,9 @@ but hold nothing.
 
 `spel deploy` prints the header account; that is the program id for `--program`, `@PROGRAM`,
 spel.toml and PDA derivation. `spel program-id` prints the ImageID, which only identifies the
-code. Every deploy gets a new address: update spel.toml, and don't mix ids across deployments.
+code. Every deploy gets a new address, which `spel deploy` records in the spel.toml entry whose
+`binary` it deployed (none matching: nothing written; `--no-save`: left alone). Don't mix ids
+across deployments.
 To change a deployed program's code and keep its address and state, `spel upgrade` it; the
 header's key signs, so only the wallet that deployed it can, and not once it's immutable
 (`deploy --immutable`, `upgrade --immutable`, `finalize`).

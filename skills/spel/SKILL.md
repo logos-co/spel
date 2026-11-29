@@ -60,7 +60,7 @@ The old `#[lez_program]` guest framework and instruction calls are retired. Clie
 - **Check the exit code.** `send`'s exit code: `0` changed, `2` nothing changed (refused in
   simulation, so not sent, with the reason printed; or a no-op), `1` error.
 - **A program is its address,** the header account `spel deploy` prints, not its ImageID
-  (`spel program-id`). Each deploy gets a new address; update `spel.toml`. `spel upgrade` keeps
+  (`spel program-id`). Each deploy gets a new address, recorded in the spel.toml entry whose `binary` it deployed. `spel upgrade` keeps
   the address (new code, same state); only the deploying wallet can, until `spel finalize`.
   `spel program-info [--verify]` shows what is deployed and whether a local build matches it.
 - **Regenerate, never hand-edit, the IDL.** Message tags are variant positions; message enums

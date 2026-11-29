@@ -29,7 +29,8 @@ use crate::hex::{decode_bytes_32, hex_encode};
 use crate::private::program_header;
 use crate::send::Wallet;
 
-pub const DEPLOY_USAGE: &str = "Usage: spel deploy [BINARY] --fee-payer <ADDRESS> [--immutable]";
+pub const DEPLOY_USAGE: &str =
+    "Usage: spel deploy [BINARY] --fee-payer <ADDRESS> [--immutable] [--no-save]";
 pub const UPGRADE_USAGE: &str =
     "Usage: spel [--program <NAME|ADDRESS>] upgrade [BINARY] --fee-payer <ADDRESS> [--immutable]";
 pub const FINALIZE_USAGE: &str =
@@ -126,14 +127,14 @@ fn new_segments(wallet: &mut Wallet, n: usize) -> Vec<AccountId> {
     segments
 }
 
-/// Deploy `binary` and print its program address on stdout. Everything else,
+/// Deploy `binary`, print its program address on stdout and return it. Everything else,
 /// including what the wallet library prints, goes to stderr, so
 /// `ADDR=$(spel deploy ...)` works.
 ///
 /// The header and segment accounts are created fresh in the wallet and hold
 /// nothing, so they cannot pay their own fees: `fee_payer` names a funded account
 /// in the same wallet that pays for every segment and header transaction.
-pub async fn deploy_command(binary: &Path, fee_payer: Option<&str>, immutable: bool) {
+pub async fn deploy_command(binary: &Path, fee_payer: Option<&str>, immutable: bool) -> AccountId {
     let (bytes, n_segments) = read_binary(binary);
     let payer = payer("deploy", fee_payer);
 
@@ -162,9 +163,9 @@ pub async fn deploy_command(binary: &Path, fee_payer: Option<&str>, immutable: b
         .unwrap_or_else(|e| fail(format!("Deploy failed: {e:?}")));
 
     drop(quiet);
-    eprintln!("✅ Program deployed. Address it with --program {address},");
-    eprintln!("   or add `address = \"{address}\"` to its entry in spel.toml.");
+    eprintln!("✅ Program deployed at {address}.");
     println!("{address}");
+    address
 }
 
 fn plural(n: usize) -> &'static str {

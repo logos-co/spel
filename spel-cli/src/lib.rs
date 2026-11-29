@@ -40,7 +40,11 @@ print the program address (the header account) on stdout.
 
 BINARY defaults to the spel.toml program's `binary`. The new accounts
 hold nothing, so --fee-payer must name a funded account in the wallet.
---immutable deploys a program that can never be upgraded.";
+--immutable deploys a program that can never be upgraded.
+
+The address is recorded in the spel.toml entry whose `binary` was
+deployed (--program picks one when several share it), keeping the rest
+of the file as it is. --no-save leaves spel.toml alone.";
 
 const UPGRADE_HELP: &str = "\
 Upload new code for a deployed program, keeping its address: a fresh
@@ -582,10 +586,12 @@ pub async fn run() {
                     _ => (deploy::FINALIZE_USAGE, FINALIZE_HELP),
                 };
                 let mut immutable = false;
+                let mut save = true;
                 let mut binary: Option<String> = None;
                 for arg in &remaining_args[2..] {
                     match arg.as_str() {
                         "--immutable" if command != "finalize" => immutable = true,
+                        "--no-save" if command == "deploy" => save = false,
                         "-h" | "--help" => {
                             println!("{usage}");
                             println!();
@@ -623,7 +629,15 @@ pub async fn run() {
                 });
                 let binary = std::path::Path::new(&binary);
                 if command == "deploy" {
-                    deploy::deploy_command(binary, fee_payer.as_deref(), immutable).await;
+                    let address =
+                        deploy::deploy_command(binary, fee_payer.as_deref(), immutable).await;
+                    record_deployment(
+                        config.as_ref(),
+                        binary,
+                        program_ref.as_deref(),
+                        &address.to_string(),
+                        save,
+                    );
                 } else {
                     deploy::upgrade_command(
                         binary,
@@ -759,6 +773,50 @@ pub async fn run() {
 }
 
 /// `[programs.<name>] address = …` entries of spel.toml, for `NAME` in `ACCOUNT@NAME`.
+/// Record a deploy's address in the spel.toml entry whose `binary` was deployed, unless `save`
+/// is off or no entry has it; otherwise say how to address the program.
+fn record_deployment(
+    config: Option<&(std::path::PathBuf, SpelConfig)>,
+    binary: &std::path::Path,
+    selected: Option<&str>,
+    address: &str,
+    save: bool,
+) {
+    let hint = || {
+        eprintln!("   Address it with --program {address}, or set `address = \"{address}\"` in");
+        eprintln!("   its spel.toml entry.");
+    };
+    let Some((path, cfg)) = config.filter(|_| save) else {
+        hint();
+        return;
+    };
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let entry = match cfg.entry_for_binary(dir, binary, selected) {
+        Ok(Some(entry)) => entry,
+        Ok(None) => {
+            eprintln!("   No spel.toml entry has this binary, so none records the address.");
+            hint();
+            return;
+        },
+        Err(e) => {
+            eprintln!("⚠️  Not recorded in spel.toml: {e}.");
+            hint();
+            return;
+        },
+    };
+    match config::record_address(path, &entry, address) {
+        Ok(Some(previous)) if previous != address => eprintln!(
+            "   Recorded in {} {entry}: address {previous} → {address}.",
+            path.display()
+        ),
+        Ok(_) => eprintln!("   Recorded in {} {entry}.", path.display()),
+        Err(e) => {
+            eprintln!("⚠️  Couldn't record the address in spel.toml: {e}.");
+            hint();
+        },
+    }
+}
+
 fn config_programs(config: Option<&SpelConfig>) -> Vec<(String, lee::AccountId)> {
     let Some(programs) = config.and_then(|cfg| cfg.programs.as_ref()) else {
         return Vec::new();

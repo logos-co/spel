@@ -158,6 +158,168 @@ impl SpelConfig {
     pub fn has_program(&self, name: &str) -> bool {
         self.programs.as_ref().is_some_and(|p| p.contains_key(name))
     }
+
+    /// The entry whose `binary` is the file `binary` (paths relative to `config_dir`), which a
+    /// deploy of that file records its address in.
+    ///
+    /// `None` when no entry has it. When several do, `selected` (the `--program` name) picks one
+    /// of them; otherwise it's an error naming them.
+    ///
+    /// # Errors
+    /// If several entries have this binary and `selected` isn't one of them.
+    pub fn entry_for_binary(
+        &self,
+        config_dir: &Path,
+        binary: &Path,
+        selected: Option<&str>,
+    ) -> Result<Option<Entry>, String> {
+        let is_it = |program: &ProgramConfig| {
+            program
+                .binary
+                .as_ref()
+                .is_some_and(|b| same_file(&config_dir.join(b), binary))
+        };
+        if let Some(program) = &self.program {
+            return Ok(is_it(program).then_some(Entry::Single));
+        }
+        let mut names: Vec<&String> = self
+            .programs
+            .iter()
+            .flatten()
+            .filter(|(_, program)| is_it(program))
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        match names.as_slice() {
+            [] => Ok(None),
+            [name] => Ok(Some(Entry::Named((*name).clone()))),
+            _ => match selected.filter(|s| names.iter().any(|n| n == s)) {
+                Some(name) => Ok(Some(Entry::Named(name.to_owned()))),
+                None => Err(format!(
+                    "programs {} in spel.toml all have this binary; pass --program <name>",
+                    names
+                        .iter()
+                        .map(|n| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            },
+        }
+    }
+}
+
+/// A program entry of `spel.toml`: `[program]`, or `[programs.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    Single,
+    Named(String),
+}
+
+impl std::fmt::Display for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Single => write!(f, "[program]"),
+            Self::Named(name) => write!(f, "[programs.{name}]"),
+        }
+    }
+}
+
+/// Whether `a` and `b` are the same file: by their canonical paths, or as written when either
+/// doesn't exist.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Set `entry`'s `address` in the `spel.toml` at `path`, keeping the rest of the file (comments,
+/// order, alignment) as it is. Returns the address it replaced, if any.
+///
+/// # Errors
+/// If the file can't be read, parsed or written, or has no such entry.
+pub fn record_address(path: &Path, entry: &Entry, address: &str) -> Result<Option<String>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+    let (text, previous) = set_address(&text, entry, address)?;
+    std::fs::write(path, text).map_err(|e| format!("cannot write '{}': {e}", path.display()))?;
+    Ok(previous)
+}
+
+/// [`record_address`] on the file's text: the new text and the address replaced.
+///
+/// An existing `address` gets the new value, keeping its trailing comment. Otherwise the key
+/// goes where a commented `# address = …` placeholder is (the scaffold's), replacing it, else
+/// first in the table.
+fn set_address(
+    text: &str,
+    entry: &Entry,
+    address: &str,
+) -> Result<(String, Option<String>), String> {
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("invalid TOML: {e}"))?;
+    let table = match entry {
+        Entry::Single => doc.get_mut("program"),
+        Entry::Named(name) => doc
+            .get_mut("programs")
+            .and_then(|programs| programs.get_mut(name.as_str())),
+    }
+    .and_then(toml_edit::Item::as_table_mut)
+    .ok_or_else(|| format!("spel.toml has no {entry} table"))?;
+
+    if let Some(item) = table.get_mut("address") {
+        let old = item.as_value().ok_or("`address` isn't a value")?;
+        let previous = old.as_str().map(str::to_owned);
+        let decor = old.decor().clone();
+        let mut new = toml_edit::Value::from(address);
+        *new.decor_mut() = decor;
+        *item = toml_edit::Item::Value(new);
+        return Ok((doc.to_string(), previous));
+    }
+
+    let is_placeholder = |line: &str| {
+        let line = line.trim_start();
+        line.strip_prefix('#').is_some_and(|rest| {
+            rest.trim_start()
+                .strip_prefix("address")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        })
+    };
+    let mut entries: Vec<(toml_edit::Key, toml_edit::Item)> = table
+        .iter()
+        .map(|(key, _)| key.to_owned())
+        .collect::<Vec<_>>()
+        .iter()
+        .filter_map(|key| table.get_key_value(key))
+        .map(|(key, item)| (key.clone(), item.clone()))
+        .collect();
+    // The placeholder is a comment line in the decor before the key after it.
+    let at = entries.iter_mut().position(|(key, _)| {
+        let decor = key.leaf_decor_mut();
+        let Some(prefix) = decor.prefix().and_then(|p| p.as_str()).map(str::to_owned) else {
+            return false;
+        };
+        if !prefix.lines().any(is_placeholder) {
+            return false;
+        }
+        let kept: String = prefix
+            .split_inclusive('\n')
+            .filter(|line| !is_placeholder(line))
+            .collect();
+        decor.set_prefix(kept);
+        true
+    });
+    let at = at.unwrap_or(0);
+    table.clear();
+    for (i, (key, item)) in entries.into_iter().enumerate() {
+        if i == at {
+            table.insert("address", toml_edit::value(address));
+        }
+        table.insert_formatted(&key, item);
+    }
+    if table.is_empty() {
+        table.insert("address", toml_edit::value(address));
+    }
+    Ok((doc.to_string(), None))
 }
 
 #[cfg(test)]
@@ -427,5 +589,74 @@ idl = "found.json"
         let dir = tempfile::tempdir().unwrap();
         let result = SpelConfig::discover(dir.path());
         assert!(result.is_none());
+    }
+
+    const SCAFFOLD: &str = r#"# demo: a spel project.
+
+[programs.demo]
+# address = ""
+idl    = "demo-idl.json"   # the IDL
+binary = "demo.bin"
+"#;
+
+    #[test]
+    fn the_address_takes_the_placeholders_place() {
+        let (text, previous) =
+            set_address(SCAFFOLD, &Entry::Named("demo".into()), "Addr1").unwrap();
+        assert_eq!(previous, None);
+        assert_eq!(
+            text,
+            "# demo: a spel project.\n\n[programs.demo]\naddress = \"Addr1\"\nidl    = \"demo-idl.json\"   # the IDL\nbinary = \"demo.bin\"\n"
+        );
+    }
+
+    #[test]
+    fn an_existing_address_is_replaced_in_place() {
+        let text = "[programs.a]\naddress = \"Old\"   # deployed\nidl = \"a.json\"\n\n[programs.b]\naddress = \"B\"\n";
+        let (text, previous) = set_address(text, &Entry::Named("a".into()), "New").unwrap();
+        assert_eq!(previous.as_deref(), Some("Old"));
+        assert_eq!(
+            text,
+            "[programs.a]\naddress = \"New\"   # deployed\nidl = \"a.json\"\n\n[programs.b]\naddress = \"B\"\n"
+        );
+    }
+
+    #[test]
+    fn without_a_placeholder_the_address_goes_first() {
+        let text = "[program]\nidl = \"p.json\"\nbinary = \"p.bin\"\n";
+        let (text, _) = set_address(text, &Entry::Single, "Addr").unwrap();
+        assert_eq!(
+            text,
+            "[program]\naddress = \"Addr\"\nidl = \"p.json\"\nbinary = \"p.bin\"\n"
+        );
+    }
+
+    #[test]
+    fn a_missing_entry_is_an_error() {
+        let err = set_address(SCAFFOLD, &Entry::Named("other".into()), "A").unwrap_err();
+        assert!(err.contains("[programs.other]"), "{err}");
+    }
+
+    #[test]
+    fn the_entry_is_found_by_its_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.bin"), b"a").unwrap();
+        fs::write(dir.path().join("b.bin"), b"b").unwrap();
+        let config: SpelConfig = toml::from_str(
+            "[programs.a]\nbinary = \"a.bin\"\n[programs.a2]\nbinary = \"./a.bin\"\n[programs.b]\nbinary = \"b.bin\"\n",
+        )
+        .unwrap();
+        let find = |file: &str, selected| {
+            config.entry_for_binary(dir.path(), &dir.path().join(file), selected)
+        };
+        assert_eq!(find("b.bin", None), Ok(Some(Entry::Named("b".into()))));
+        assert_eq!(find("c.bin", None), Ok(None));
+        // Two entries share a.bin: --program picks one, else it's ambiguous.
+        assert_eq!(
+            find("a.bin", Some("a2")),
+            Ok(Some(Entry::Named("a2".into())))
+        );
+        assert!(find("a.bin", None).unwrap_err().contains("a, a2"));
+        assert!(find("a.bin", Some("b")).is_err());
     }
 }

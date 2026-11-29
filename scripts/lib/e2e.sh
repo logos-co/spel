@@ -186,6 +186,10 @@ e2e_wallet() {
 e2e_deploy() {
     log "Deploying..."
     step deploy make deploy SPEL="$SPEL_BIN" FEE_PAYER="$FEE_PAYER"
-    grep -q '^address = "' spel.toml || fail "make deploy didn't record the address in spel.toml"
+    # spel deploy records the address in the entry whose binary it deployed.
+    grep -q "Recorded in .*spel.toml \[programs.$PROGRAM\]" "$LOG_DIR/deploy.log" \
+        || fail "spel deploy didn't record the address (see $LOG_DIR/deploy.log)"
+    grep -q '^address = "' spel.toml || fail "spel deploy didn't write the address to spel.toml"
+    ! grep -q '^# *address' spel.toml || fail "the address placeholder is still in spel.toml"
     log "  $(grep '^address' spel.toml)"
 }

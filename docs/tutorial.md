@@ -117,7 +117,10 @@ A `spel.toml` maps a name to the deployment and its IDL:
 [programs.token]
 address = "<the address from step 4>"
 idl = "artifacts/token-idl.json"
+binary = "target/guest/token.bin"
 ```
+
+With `binary` in the entry, a later `spel deploy` records the new address here itself.
 
 Accounts can carry wallet labels:
 

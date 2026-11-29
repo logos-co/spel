@@ -23,7 +23,8 @@ The core crate needs no annotations. Doc comments become help text. A missing na
 ADDR=$(spel deploy target/guest/token.bin --fee-payer $PAYER)
 ```
 
-`$ADDR` is the program's id from now on (not the ImageID). New deploy → new address.
+`$ADDR` is the program's id from now on (not the ImageID). New deploy → new address; a spel.toml
+entry whose `binary` is the deployed file gets it written in (`--no-save` to skip).
 
 ## 3. Configure
 

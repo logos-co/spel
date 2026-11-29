@@ -145,7 +145,7 @@ Defaults: LEZ `v0.4.0-rc3`, spel-attrs at this spel's commit.
 ### deploy, upgrade, finalize, program-info, program-id, pda, idl
 
 ```bash
-ADDR=$(spel deploy target/guest/token.bin --fee-payer <funded> [--immutable])
+ADDR=$(spel deploy target/guest/token.bin --fee-payer <funded> [--immutable] [--no-save])   # records ADDR in the entry with that binary
 spel --program token upgrade [BINARY] --fee-payer <funded> [--immutable]   # new code, same address
 spel --program token finalize --fee-payer <funded>          # immutable, code unchanged
 spel program-id target/guest/token.bin --format hex        # ImageID, not the address

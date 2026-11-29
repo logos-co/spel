@@ -77,7 +77,8 @@ idl     = "artifacts/nft-idl.json"
 - With exactly one `[programs.<name>]`, or a single unnamed `[program]` table, it is selected
   without `--program`. With several, pass `--program`.
 - `[program]` and `[programs]` are mutually exclusive.
-- Each deployment gets a fresh address: update `address` after every deploy.
+- Each deployment gets a fresh address. `spel deploy` records it in the entry whose `binary` it
+  deployed (see [`deploy`](#deploy)).
 
 **IDL generation settings:** a program's `core` crate and an `[idl-gen]` table let
 `spel generate-idl --program <name>` run with no other arguments (see
@@ -494,7 +495,7 @@ It writes:
 | `<snake>_core/` | the `Message` enum and `CounterState`, marked for `generate-idl` behind the `idl` feature ([idl.md](idl.md#markers)) |
 | `<snake>_program/` | `handle_message`: the counter's logic, with host tests |
 | `guest/` | the risc0 guest, `lee_core::actor_entrypoint!(handle_message)`; its own workspace, built in Docker |
-| `spel.toml` | the program's `idl`, `binary` and `core`; `make deploy` fills in `address` |
+| `spel.toml` | the program's `idl`, `binary` and `core`; `spel deploy` fills in `address` |
 | `Makefile` | `build` (`cargo risczero build`), `idl`, `deploy FEE_PAYER=<account>`, `test` |
 
 ```bash
@@ -559,7 +560,7 @@ regenerate.
 ## `deploy`
 
 ```bash
-spel deploy [BINARY] --fee-payer <ACCOUNT> [--immutable]
+spel deploy [BINARY] --fee-payer <ACCOUNT> [--immutable] [--no-save]
 ```
 
 Deploys a program through LEZ's `program_loader`: creates a fresh header account and the
@@ -569,8 +570,15 @@ address (the header account) on stdout; progress goes to stderr, so
 `--fee-payer` must be a funded account in the wallet, since the new accounts hold nothing.
 `--immutable` marks the program as one that can't be upgraded later.
 
-Each deploy produces a new address. The header's key stays in the wallet: it is what
-[`upgrade`](#upgrade) and [`finalize`](#finalize) sign with.
+Each deploy produces a new address, which `deploy` records in `spel.toml`: in the entry whose
+`binary` is the file it deployed (the default binary's entry, or the one whose `binary` names
+the `BINARY` given). It replaces that entry's `address`, or the scaffold's commented
+`# address = ""` placeholder, and leaves the rest of the file as it is. When several entries
+have that binary, `--program <name>` picks one; when none has it, nothing is written.
+`--no-save` leaves `spel.toml` alone.
+
+The header's key stays in the wallet: it is what [`upgrade`](#upgrade) and
+[`finalize`](#finalize) sign with.
 
 ---
 
