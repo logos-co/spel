@@ -323,7 +323,9 @@ message to a witnessed account is.
 
 After inclusion, `send` waits for the block, fails with exit `2` if the transaction reverted
 there (its fee is still charged), syncs the wallet's private accounts, and prints what changed,
-with private states read from the wallet's decrypted copies. A dry run of a private call shows
+with private states read from the wallet's decrypted copies. If that sync fails, the transaction
+still landed: `send` prints the hash, warns, and skips the diff (exit `0`); run `wallet account
+sync-private`. `spel transfer` does the same. A dry run of a private call shows
 the declared actors only: inference needs the wallet's simulation, which runs only when sending.
 
 ```bash
@@ -357,7 +359,7 @@ Included in block 356. Changed:
 | exit | meaning |
 | --- | --- |
 | `0` | included; at least one declared actor changed |
-| `2` | nothing changed: refused in simulation (not sent; the reason is printed), reverted after inclusion (private calls; the fee is charged), or it was included and changed no declared actor (a no-op, like a second `initialize-holding`) |
+| `2` | nothing changed: refused in simulation (not sent; the reason is printed), reverted after inclusion (the fee is charged; a call that passed simulation can still revert when the state it ran on changed before its block), or it was included and changed no declared actor (a no-op, like a second `initialize-holding`) |
 | `1` | not sent or not included: bad arguments, unknown message or field, unresolvable account or program, a signer without a key in the wallet, an IDL that doesn't match the root's program, a wallet error, or a timeout |
 
 stdout carries only the transaction hash; the guardrail, progress and diff go to stderr. [`spel tx

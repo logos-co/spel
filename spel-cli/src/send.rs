@@ -1033,7 +1033,7 @@ async fn send_public(
         })
         .collect();
 
-    let (hash, block) = {
+    let hash = {
         // The wallet prints on stdout; keep stdout for the transaction hash.
         let _quiet = StdoutToStderr::new();
         let hash = match wallet
@@ -1050,13 +1050,21 @@ async fn send_public(
             Err(e) => fail(format!("send refused by the wallet: {e:#}")),
         };
         eprintln!("Submitted {hash}, waiting for a block...");
-        let (_, block) = wallet
-            .poll_transaction(hash)
-            .await
-            .unwrap_or_else(|e| fail(format!("{hash} was not included: {e:#}")));
-        (hash, block)
+        hash
     };
+    // A public transaction can land reverted too: it passed simulation, but the state it ran on
+    // changed before its block. Its fee is charged, nothing else applies.
+    let (block, reverted) = crate::private::landed(wallet, hash)
+        .await
+        .unwrap_or_else(|e| fail(e));
     println!("{hash}");
+    if reverted {
+        eprintln!(
+            "⚠️  Included in block {block}, but it reverted: its fee was charged and nothing else \
+             applied."
+        );
+        process::exit(EXIT_NO_CHANGE);
+    }
 
     let after = read_states(wallet, &prepared.list)
         .await
@@ -1296,7 +1304,11 @@ async fn send_private(
         );
     }
     eprintln!("Submitted {hash}, waiting for a block...");
-    let (block, reverted) = crate::private::settle(wallet, hash)
+    let crate::private::Settled {
+        block,
+        reverted,
+        synced,
+    } = crate::private::settle(wallet, hash)
         .await
         .unwrap_or_else(|e| fail(e));
     println!("{hash}");
@@ -1317,6 +1329,11 @@ async fn send_private(
              applied."
         );
         process::exit(EXIT_NO_CHANGE);
+    }
+    if !synced {
+        // The private states would be the wallet's stale copy: no diff rather than a wrong one.
+        eprintln!("Included in block {block}; what changed can't be shown until the wallet syncs.");
+        return;
     }
     let mut after = Vec::with_capacity(prepared.list.len());
     for planned in &prepared.list {

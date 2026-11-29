@@ -637,7 +637,8 @@ pub async fn submit_command(args: &[String], wallet: &mut Wallet) {
             ))
         });
     eprintln!("Submitted {hash}, waiting for a block...");
-    let (block, reverted) = crate::private::settle(wallet, hash)
+    // A public transaction: nothing for the wallet's private accounts to catch up with.
+    let (block, reverted) = crate::private::landed(wallet, hash)
         .await
         .unwrap_or_else(|e| fail(e));
     println!("{hash}");

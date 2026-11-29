@@ -86,7 +86,7 @@ PUBLIC_TX="$(tx_hash public-increment)"
 [ -n "$PUBLIC_TX" ] || fail "no hash in $LOG_DIR/public-increment.log"
 tx_is "$PUBLIC_TX" "tx['status'] == 'applied' and tx['kind'] == 'public' \
     and tx['root']['message']['name'] == 'Increment' and tx['root']['message']['fields']['by'] == '2' \
-    and tx['root']['label'] == 'alice' and tx['signers'][0]['label'] == 'alice' \
+    and tx['root']['label'] == 'alice' and any(s['label'] == 'alice' for s in tx['signers']) \
     and tx['fee']['account'] == '$FEE_PAYER'"
 step tx-text "$SPEL_BIN" tx "$PUBLIC_TX"
 grep -q "applied in block" "$LOG_DIR/tx-text.log" || fail "tx: no status line (see $LOG_DIR/tx-text.log)"

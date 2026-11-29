@@ -324,7 +324,9 @@ pub async fn transfer_command(
             .0
     };
     eprintln!("Submitted {hash}, waiting for a block...");
-    let (block, reverted) = private::settle(&mut wallet, hash)
+    let private::Settled {
+        block, reverted, ..
+    } = private::settle(&mut wallet, hash)
         .await
         .unwrap_or_else(|e| fail(e));
     println!("{hash}");

@@ -357,12 +357,12 @@ pub async fn sync(wallet: &mut Wallet, rescan: bool) -> Result<(), String> {
         .map_err(|e| format!("saving the wallet: {e:#}"))
 }
 
-/// Waits for `hash`'s block, then syncs the private accounts. Returns the block and whether the
-/// transaction reverted there (included and charged, with no other effect).
+/// Waits for `hash`'s block. Returns the block and whether the transaction reverted there
+/// (included and charged, with no other effect).
 ///
 /// # Errors
 /// If the transaction isn't included or the block can't be read.
-pub async fn settle(wallet: &mut Wallet, hash: common::HashType) -> Result<(u64, bool), String> {
+pub async fn landed(wallet: &Wallet, hash: common::HashType) -> Result<(u64, bool), String> {
     let (_, block_id) = {
         let _quiet = StdoutToStderr::new();
         wallet
@@ -375,14 +375,49 @@ pub async fn settle(wallet: &mut Wallet, hash: common::HashType) -> Result<(u64,
         .await
         .map_err(|e| format!("reading block {block_id}: {e:#}"))?
         .ok_or_else(|| format!("block {block_id} not found"))?;
-    let reverted = block
-        .body
-        .transactions
+    Ok((block_id, reverted_in(&block.body, hash)))
+}
+
+/// Whether the transaction `hash` reverted in a block with this body.
+#[must_use]
+pub fn reverted_in(body: &common::block::BlockBody, hash: common::HashType) -> bool {
+    body.transactions
         .iter()
         .position(|tx| tx.hash() == hash)
-        .is_some_and(|position| block.body.is_reverted(position));
-    sync(wallet, false).await?;
-    Ok((block_id, reverted))
+        .is_some_and(|position| body.is_reverted(position))
+}
+
+/// Where a transaction landed, and whether the wallet's private accounts caught up with it.
+pub struct Settled {
+    pub block: u64,
+    pub reverted: bool,
+    /// The sync after it succeeded. If not, the transaction still landed (and the caller still
+    /// reports it), but the wallet's decrypted private states may predate it.
+    pub synced: bool,
+}
+
+/// [`landed`], then a sync of the private accounts. A failed sync doesn't fail the call: the
+/// transaction is in, so the caller has to report it. It's a warning, and `synced` is false.
+///
+/// # Errors
+/// If the transaction isn't included or the block can't be read.
+pub async fn settle(wallet: &mut Wallet, hash: common::HashType) -> Result<Settled, String> {
+    let (block, reverted) = landed(wallet, hash).await?;
+    let synced = match sync(wallet, false).await {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!(
+                "⚠️  {hash} landed in block {block}, but {e}. The wallet's private states may \
+                 predate it: run `wallet account sync-private`."
+            );
+            false
+        },
+    };
+    Ok(Settled {
+        block,
+        reverted,
+        synced,
+    })
 }
 
 /// An actor's state: a private account's from the wallet's decrypted copy, a public one's from the
@@ -663,6 +698,51 @@ mod tests {
                 undeclared_program(&ExecutionFailureKind::KeyNotFoundError),
                 None
             );
+        }
+    }
+
+    mod landing {
+        use super::*;
+        use common::block::BlockBody;
+        use common::transaction::LeeTransaction;
+        use lee::public_transaction::{Message, PublicExecution, WitnessSet};
+        use lee::PublicTransaction;
+        use lee_core::account::Nonce;
+        use lee_core::execution_state::PublicExecutionContext;
+        use lee_core::RootCall;
+
+        /// A fee-exempt public call, told apart by `nonce`.
+        fn tx(nonce: u128) -> LeeTransaction {
+            let account = AccountId::new([1; 32]);
+            let message = Message {
+                public_context: PublicExecutionContext::new([], []),
+                execution: PublicExecution {
+                    root: RootCall {
+                        to: Actor::new(account, AccountId::new([9; 32])),
+                        message: Vec::new(),
+                    },
+                    fee: None,
+                },
+                nonces: [(account, Nonce(nonce))].into(),
+                admission_evidence: Vec::new(),
+            };
+            LeeTransaction::Public(PublicTransaction::new(
+                message,
+                WitnessSet::from_raw_parts(Vec::new()),
+            ))
+        }
+
+        #[test]
+        fn a_transaction_reverted_by_its_position_in_the_block() {
+            let (applied, reverted, elsewhere) = (tx(0), tx(1), tx(2));
+            let body = BlockBody {
+                transactions: vec![applied.clone(), reverted.clone()],
+                reverted: vec![1],
+            };
+            assert!(!reverted_in(&body, applied.hash()));
+            assert!(reverted_in(&body, reverted.hash()));
+            // Not in the block: not reverted there.
+            assert!(!reverted_in(&body, elsewhere.hash()));
         }
     }
 }

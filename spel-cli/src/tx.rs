@@ -364,12 +364,7 @@ pub async fn tx_command(
         .await
         .unwrap_or_else(|e| fail(format!("reading block {block_id}: {e:#}")))
         .unwrap_or_else(|| fail(format!("block {block_id} not found")));
-    let reverted = block
-        .body
-        .transactions
-        .iter()
-        .position(|included| included.hash() == hash)
-        .is_some_and(|position| block.body.is_reverted(position));
+    let reverted = crate::private::reverted_in(&block.body, hash);
 
     let names = Names {
         wallet: Some(&wallet),
