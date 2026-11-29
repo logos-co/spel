@@ -1,5 +1,24 @@
 ## Unreleased (private calls, on the LEZ v0.4.0-rc3 port)
 
+### 💥 Breaking Changes
+
+- **LEZ v0.4.0-rc3 and its actor model.** A program handles one message for one actor and is
+  written against `lee_core` directly. The guest framework (`spel-framework`,
+  `spel-framework-macros`, `#[lez_program]`) and instruction transactions are retired;
+  `spel-client-gen` is parked outside the workspace.
+- **IDL version 2**, generated from a program's core crate: `messages` (the variant index is the
+  Borsh tag), `state_types`, `events` and `types`, no accounts. `spel generate-idl [<CRATE_DIR>]`
+  takes `--message`, `--state` (repeatable), `--events` and `--namespace`, else the program's
+  `core` and `[idl-gen]` in `spel.toml`, else the crate's `#[message]` / `#[state]` / `#[event]`
+  markers (the new `spel-attrs` crate). Version 1 IDLs, and early v2 ones with a `state` field,
+  are refused with a hint to regenerate.
+- **`spel send --root ACCOUNT[@PROGRAM]`** replaces instruction calls: explicit `--signer`s, an
+  access list from the root, `--actor`s and account fields (`--no-auto-actors`), a guardrail
+  printed before sending, and what changed printed after. Exit `0` changed, `2` nothing changed
+  (refused in simulation and not sent, reverted, or a no-op), `1` error. **`spel inspect
+  ACCOUNT[@PROGRAM]`** reads and decodes an actor's state, or lists an account's states.
+  **`spel encode`** prints a message's Borsh bytes.
+
 ### ✨ Features
 
 - **`spel upgrade`** uploads new code for a deployed program and keeps its address and state
@@ -56,7 +75,8 @@
 - **`spel inspect`** reads private accounts, syncing the wallet first.
 - **`spel pda … --owner ACCOUNT | --group GROUP [--register [--label L] [--rescan]]`** derives a
   private PDA under an owned account's keys or a wallet group's secret, and records it in the
-  wallet so calls can witness it. Seeds may be `account:<ACCOUNT>` or `0x`-prefixed hex. A
+  wallet so calls can witness it. Seeds may be `account:<ACCOUNT>`, 64 hex digits (with or
+  without `0x`), or a string of up to 32 bytes. A
   group's PDA derives from the program's ImageID, read from its deployed header.
 - **`spel blind BASE FACTOR [--hex]`:** `AccountId::blinded`, for derived seeds and pseudonyms.
 - **`spel transfer --from A --to B --amount N`:** native balance between any accounts the wallet
@@ -84,6 +104,14 @@
 - Without `--`, a message field named like a global option (`--data`, `--program`, `--idl`, …)
   after the message name was taken as that option: the field went missing, or, for `--program`,
   the call silently changed program. `send` and `encode` now stop and ask for the `--`.
+- A public `send` whose transaction reverted in its block (it passed simulation, but the state
+  it ran on changed) reported the fee payer's balance as a change, or a no-op, with exit `0`; it
+  now says it reverted and exits `2`.
+- A transaction that landed is reported even when the wallet's private sync after it fails:
+  `send`, `transfer` and `submit` exited `1` without printing the hash. They now print it, and
+  `send` and `transfer` warn to run `wallet account sync-private`; `submit` no longer syncs.
+- `spel deploy` counts program_loader segments over a packaged binary's user ELF, as the loader
+  does, instead of the whole `.bin`, which could ask for one segment too many and fail.
 
 ## v0.7.0 (2026-09-16)
 

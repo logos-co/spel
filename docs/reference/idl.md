@@ -26,11 +26,11 @@ Version 2 replaces the instruction-based version 1 of the retired `#[lez_program
 | field | meaning |
 | --- | --- |
 | `version` | always `"2"` |
-| `name` | the program's name and event namespace (`token` for `token_core`) |
+| `name` | the program's name and event namespace: the crate name without `_core` (`token` for `token_core`), unless `--namespace` names it |
 | `messages` | the external message enum's variants, in enum order |
 | `state_types` | the types of an actor's state: usually one, several for untagged state types; omitted if none was given to the generator |
 | `events` | the events the program emits; omitted if none |
-| `types` | every struct and enum the messages, state and events reference, sorted by name |
+| `types` | every struct and enum the messages, state and events reference, sorted by name; omitted if none |
 
 ## `messages`
 
@@ -133,15 +133,15 @@ The generator (`spel_framework_core::idl_gen::generate_idl`, feature `idl-gen`) 
 crate's source with `syn`; the program needs no annotations, though it can [mark](#markers)
 what it would otherwise name. It reads:
 
-- **the message enum** (`--message`, else the enum marked `#[message]`): variants in order,
-  their fields and doc comments. A program's internal message enum (messages only its own
-  actors send) is left out: nobody outside sends it.
+- **the message enum** (`--message`, else the enum marked `#[message]`), defined in the crate
+  itself: variants in order, their fields and doc comments. A program's internal message enum
+  (messages only its own actors send) is left out: nobody outside sends it.
 - **the state types** (`--state`, repeatable, else the types marked `#[state]`), written to
   `state_types` in the order given, or for markers in declaration order (a module's items
   where its `mod` is declared).
-- **the events** (`--events <module>`, else the impls of the trait marked `#[event]`): every
-  `impl <Trait> for <Struct> { const NAME: &str = "…"; }` in that module (whatever the trait),
-  or every impl of the marked trait anywhere in the crate, in declaration order. The impl's
+- **the events** (`--events <module>`, nested as `a::b`, else the impls of the trait marked
+  `#[event]`): every `impl <Trait> for <Struct> { const NAME: &str = "…"; }` in that module
+  (whatever the trait), or every impl of the marked trait anywhere in the crate, in declaration order. The impl's
   `NAME` names the event; the struct is its payload. With neither, the IDL has no events: the
   generator doesn't guess from `const NAME`.
 - **every type those reference**, across the crate's path dependencies (`Cargo.toml`
@@ -197,19 +197,33 @@ pub enum Message { Increment { by: u64 }, Reset }
 crate this way.
 
 Names win over markers: a command-line flag first, then `spel.toml`'s `[idl-gen]`, then the
-markers. When a name and the markers disagree, the generator uses the name and warns. Mark
+markers. The `spel.toml` program is the one `--program` names, or the default one when no crate
+directory is given; its `core` key is the crate directory, and `[idl-gen]` takes `message`,
+`state` (a name or a list; `--state` replaces it), `events` and `namespace`:
+
+```toml
+[programs.token]
+core = "programs/token/core"
+
+[programs.token.idl-gen]
+message = "Message"
+state   = "TokenState"
+events  = "event"
+```
+
+ When a name and the markers disagree, the generator uses the name and warns. Mark
 one message enum: several fail generation. Several marked event traits are fine: their impls
 merge.
 
-Type rules: `String` → `string`, `AccountId` → `account_id`, `ProgramId` → `program_id`;
-`Box<T>` is transparent; type aliases resolve to their target; array lengths must be integer
+Type rules: `String` → `string`, `AccountId` → `account_id`, `ProgramId` → `program_id`,
+`PdaSeed` → `[u8; 32]`; `Box<T>` is transparent; type aliases resolve to their target; array lengths must be integer
 literals. Items under `#[cfg(test)]` or `#[cfg(feature = "…")]` are skipped, so test-only
 types never reach an IDL.
 
 It fails, naming the cause, when:
 
-- the message enum, state type or events module doesn't exist (a rename breaks generation
-  instead of silently dropping a type);
+- the message enum, state type or events module doesn't exist in the crate itself (a rename
+  breaks generation instead of silently dropping a type);
 - no message enum is named or marked, or several enums are marked `#[message]`;
 - `--message` names a struct, or an enum with more than 256 variants;
 - the events module has no event impls, a marked event trait has no impls, or an impl of one

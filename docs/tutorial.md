@@ -73,7 +73,8 @@ spel generate-idl programs/token/core --message Message --state TokenState --eve
 
 No annotations are needed: the generator reads the named enum, state type and events module,
 plus every type they reference (following path dependencies), and takes doc comments as help
-text. A name that doesn't exist fails the run, so a rename can't silently drop a type. The
+text. Instead of flags, the crate can [mark](reference/idl.md#markers) them, or spel.toml can
+name them; then `spel generate-idl` needs none. A name that doesn't exist fails the run, so a rename can't silently drop a type. The
 format is described in [reference/idl.md](reference/idl.md).
 
 The IDL already drives help:
@@ -151,6 +152,7 @@ usdc (2hiv…) signs. In this transaction that authorizes:
   (usdc (2hiv…), token)    root
 alice (J3q2…) signs. In this transaction that authorizes:
   (alice (J3q2…), token)   reachable: any program in the conversation can send it owner messages
+Fee payer: $PAYER
 ```
 
 - `--root` is the actor that receives the message.
@@ -194,12 +196,15 @@ $ spel inspect alice@token
 }
 ```
 
-An account holds one state per program. Without a program, `inspect` lists them:
+An account holds one state per program. Here `spel inspect alice` decodes the same state:
+spel.toml's only program is the default. With no program selected (no `@PROGRAM`, no
+`--program`, no spel.toml program to default to, as outside this directory), `inspect` lists
+them, by spel.toml name or else by address:
 
 ```bash
 $ spel inspect alice
 {
-  "token": "01194a…"
+  "<the token address>": "01194a…"
 }
 ```
 
@@ -217,7 +222,8 @@ $ echo $?
 
 The wallet simulates every transaction before sending it, and doesn't send one that would be
 refused: it would still pay its fee. SPEL prints the reason. A transaction that is included but
-changes nothing (a no-op, like a second `initialize-holding`) exits `2` as well. Exit `0` means
+changes nothing (a no-op, like a second `initialize-holding`), or reverts in its block because
+the state it ran on changed after the simulation, exits `2` as well. Exit `0` means
 something changed, `2` means nothing did, `1` means it wasn't sent or included. Scripts should
 check the exit code, not inclusion.
 

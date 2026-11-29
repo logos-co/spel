@@ -67,19 +67,19 @@ spel inspect alice@token
 | command | what it does |
 | --- | --- |
 | `init <PROJECT>` | scaffold an actor program (a counter): core, handler and guest crates, spel.toml, Makefile |
-| `generate-idl [<CRATE_DIR>] [--message <ENUM>] [--state <TYPE>]... [--events <MODULE>]` | IDL v2 from a core crate; missing values come from spel.toml (`core`, `[idl-gen]`), then from `spel-attrs` markers |
+| `generate-idl [<CRATE_DIR>] [--message <ENUM>] [--state <TYPE>]... [--events <MODULE>] [--namespace <NAME>]` | IDL v2 from a core crate; missing values come from spel.toml (`core`, `[idl-gen]`), then from `spel-attrs` markers |
 | `send --root <ACCOUNT>[@<PROGRAM>] … -- <MESSAGE> [--field value]…` | send one message to an actor, publicly or privately; reports what changed |
 | `send … --co-signer <ACCOUNT> --export <FILE>`, `sign <FILE>`, `submit <FILE>` | a public transaction signed in several wallets: export it, sign it in each, submit it |
 | `tx <HASH> [--wait]` | look up a transaction: its block, whether it applied or reverted, and its decoded call |
 | `inspect <ACCOUNT>[@<PROGRAM>]` | read and decode an actor's state (a private one from the wallet's decrypted copy), or list every program holding state on an account |
 | `encode <MESSAGE> [--field value]…` | print a message's Borsh bytes as hex |
-| `deploy [BINARY] --fee-payer <ACCOUNT>` | deploy a program through LEZ's program loader, print its address |
+| `deploy [BINARY] --fee-payer <ACCOUNT> [--immutable] [--no-save]` | deploy a program through LEZ's program loader, print its address and record it in spel.toml |
 | `upgrade [BINARY] --fee-payer <ACCOUNT> [--immutable]` | upload new code for the `--program`, keeping its address |
 | `finalize --fee-payer <ACCOUNT>` | make the `--program` immutable, keeping its code |
 | `program-info [<NAME\|ADDRESS>] [--verify [BINARY]]` | show a deployed program's ImageID, segments, mutability and whether this wallet can upgrade it; `--verify` compares a local build |
 | `program-id <FILE>…` | print a binary's ImageID (not its address) |
 | `--program <ADDRESS> pda <SEED>…` | derive a public PDA from raw seeds |
-| `pda <SEED> --owner <ACCOUNT> \| --group <GROUP> [--register]` | derive a private PDA under an owned account's keys or a wallet group's, and record it in the wallet |
+| `--program <PROGRAM> pda <SEED>… --owner <ACCOUNT> \| --group <GROUP> [--register]` | derive a private PDA under an owned account's keys or a wallet group's, and record it in the wallet |
 | `blind <BASE> <FACTOR>` | `AccountId::blinded`, for derived seeds and pseudonyms |
 | `transfer --from <ACCOUNT> --to <ACCOUNT \| keys:FILE \| pda:SEED> --amount <N>` | move native balance, public or private; `pda:` funds a public PDA of `--program` |
 | `idl` | print the loaded IDL |
@@ -90,7 +90,8 @@ spel inspect alice@token
 ## How `send` builds a transaction
 
 - **Root:** the actor that receives the message. Its program comes from `@PROGRAM`, else
-  `--program`, else the `spel.toml` program named like the IDL.
+  `--program` (or the `spel.toml` program, when it has only one), else the `spel.toml` program
+  named like the IDL.
 - **Access list:** LEZ loads only declared actors. SPEL declares the root, each `--actor`, an
   actor on the root's program for every `account_id` / `Option<account_id>` message field
   (`none` adds nothing), and each signer. An explicit `--actor` for an account replaces its
@@ -101,12 +102,13 @@ spel inspect alice@token
   sending.
 - **Outcome:** the wallet simulates every send and doesn't send one that would be refused (it
   would still pay its fee); SPEL prints the reason. Otherwise SPEL reads every
-  declared actor before and after inclusion and prints what changed. It never says "confirmed".
+  declared actor before and after inclusion and prints what changed, or that the transaction
+  reverted in its block. It never says "confirmed".
 
 | exit | meaning |
 | --- | --- |
 | `0` | included, and at least one declared actor changed |
-| `2` | nothing changed: refused in simulation (not sent, reason printed), reverted after inclusion (private calls; the fee is charged), or included as a no-op |
+| `2` | nothing changed: refused in simulation (not sent, reason printed), reverted after inclusion (the fee is charged), or included as a no-op |
 | `1` | error: bad arguments, a signer whose key the wallet lacks, an IDL that doesn't match the program, not included |
 
 The transaction hash goes to stdout, everything else to stderr, so `TX=$(spel … send …)`
