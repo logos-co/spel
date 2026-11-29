@@ -28,11 +28,11 @@ for the `--` instead of taking the field as the option.
 | --- | --- |
 | `-i, --idl <FILE>` | the IDL (v2). Overrides a `spel.toml` IDL. |
 | `-p, --program <NAME\|ADDRESS>` | a `spel.toml` program name (also loads its IDL), or a program address in base58 or hex |
-| `--fee-payer <ACCOUNT>` | the account that pays the fee (`send`, `deploy`); for a private call, an owned private account |
-| `--binary <FILE>` | a program's binary (the R0BF `.bin`), repeatable. A private call uses each one whose ImageID matches a program it runs, instead of loading that program from the chain. `deploy` takes one, which overrides the `spel.toml` `binary` |
+| `--fee-payer <ACCOUNT>` | the account that pays the fee (`send`, `deploy`, `upgrade`, `finalize`); for a private call, an owned private account. The loader commands take an id, not a label |
+| `--binary <FILE>` | a program's binary (the R0BF `.bin`), repeatable. A private call uses each one whose ImageID matches a program it runs, instead of loading that program from the chain. `deploy` and `upgrade` take one, which overrides the `spel.toml` `binary`; `program-info --verify` uses the first |
 | `-t, --type <TYPE>` | `inspect`: decode as this IDL type instead of the state type |
 | `-d, --data <HEX>` | `inspect`: decode these bytes offline instead of fetching |
-| `--format <text\|hex\|json>` | `program-id` output format; `program-info` and `tx` take `text`/`json` |
+| `--format <text\|hex\|json>` | `program-id` output format; `program-info` and `tx` take `text`/`json`. Also `--format=<F>` |
 
 ### Wallet
 
@@ -42,8 +42,10 @@ Commands that touch the chain open LEZ's wallet from `LEE_WALLET_HOME_DIR`
 ### Accounts and programs
 
 - **Accounts** are base58 or hex ids, with an optional `Public/` or `Private/` prefix, or
-  **wallet labels** (`wallet account new public --label alice`). Labels resolve in `--root`,
-  `--actor`, `--signer`, `--fee-payer`, `inspect`, and in account-typed message fields. A
+  **wallet labels** (`wallet account new public --label alice`). Labels resolve in `send`'s
+  `--root`, `--actor`, `--signer`, `--co-signer`, `--seal`, `--recover` and `--fee-payer`, in
+  `inspect`, `transfer`, `pda --owner`, `account:` seeds and `blind`, and in account-typed
+  message fields; not in `encode`, nor in the loader commands' `--fee-payer`. A
   message field (or a `Vec<account_id>` element) also takes `keys:<FILE>`: a private account
   known by its keys (`wallet account show-keys` output), whose id they derive.
   An account is **private** when it has the `Private/` prefix, when its label names a private
@@ -130,12 +132,14 @@ spel [GLOBAL OPTIONS] send --root <ACCOUNT>[@<PROGRAM>] [SEND OPTIONS] [--] <MES
 
 The message name is the IDL variant in kebab-case, snake_case or as written (`new-definition`,
 `new_definition`, `NewDefinition`). Fields are `--<field>` in kebab-case; unknown fields are
-refused. `spel --idl <IDL> -- <message> --help` lists a message's fields and documentation.
+refused. `spel --idl <IDL> -- <message> --help` lists a message's fields and documentation (a
+message named like a spel command, such as `transfer`, reaches that command instead).
 
 ### The root's program
 
-From `@PROGRAM` on `--root`; else `--program`; else the `spel.toml` program named like the IDL
-(`token` for the token IDL). Without any of these `send` stops.
+From `@PROGRAM` on `--root`; else `--program`; else the `spel.toml` program selected without
+`--program` (the only one); else the `spel.toml` program named like the IDL (`token` for the
+token IDL). Without any of these `send` stops.
 
 ### The access list
 
@@ -207,13 +211,16 @@ fixes everything the signatures cover: each signer's nonce, the authorized accou
 fee, measured as `send` measures it (simulated with every signer authorized, priced at the base
 fees the wallet's fee headroom could reach). The payer is `--fee-payer`, else the first signer;
 it signs too. A call that reverts in simulation isn't written (exit `2`). Only public calls
-export.
+export: a co-signer is a public account, and not also a `--signer`. `--export` doesn't combine
+with `--dry-run`.
 
 `spel sign FILE [--yes]` checks the signatures already in the file, prints the exporter's
 summary and, decoded from the message bytes, what the signature covers: the root, the message
 (with the root program's IDL from `spel.toml`, or `--idl`), the actors, the fee and the signers.
-It then signs for every missing signer whose key this wallet holds, after a prompt (`--yes`
-skips it; without a terminal, `--yes` is required). `spel submit FILE` refuses a file a signer
+It then signs for every missing signer whose key this wallet holds, after a prompt (`--yes` or
+`-y` skips it; without a terminal, it is required). A file every signer signed is left as it
+is; one this wallet holds no missing signer's key for is refused (exit `1`), as is a declined
+prompt. `spel submit FILE` refuses a file a signer
 hasn't signed or whose message changed after signing, then sends it and waits for its block:
 exit `0` included, `2` included but reverted, `1` otherwise. Submitting it again finds the same
 inclusion.
@@ -273,6 +280,9 @@ pay (tag 3, 33 bytes) to (seat (9Wj…), payroll), as a privacy-preserving trans
 Access list:
   (seat (9Wj…), payroll) root, private: authorized by this wallet's keys
 Credit sealed to emp1
+seat (9Wj…) authorizes with this wallet's key. In this transaction that authorizes:
+  (seat (9Wj…), payroll) root
+  program payroll: from the chain
   + (treasury (8bw…), payroll) reached in simulation, private PDA: only its program's seed grant can authorize it
 ```
 
@@ -364,28 +374,29 @@ Included in block 356. Changed:
 | `2` | nothing changed: refused in simulation (not sent; the reason is printed), reverted after inclusion (the fee is charged; a call that passed simulation can still revert when the state it ran on changed before its block), or it was included and changed no declared actor (a no-op, like a second `initialize-holding`) |
 | `1` | not sent or not included: bad arguments, unknown message or field, unresolvable account or program, a signer without a key in the wallet, an IDL that doesn't match the root's program, a wallet error, or a timeout |
 
-stdout carries only the transaction hash; the guardrail, progress and diff go to stderr. [`spel tx
+stdout carries only the transaction hash (or the `--dry-run=json` plan); the guardrail, progress
+and diff go to stderr. [`spel tx
 HASH`](#tx) looks the transaction up later.
 
 ### Dry run
 
-`--dry-run` prints the guardrail and the encoded message and sends nothing. `--dry-run=json`
-prints a machine-readable plan:
+`--dry-run` prints the guardrail and the encoded message (`Message: <hex>`) on stderr and sends
+nothing. `--dry-run=json` prints a machine-readable plan on stdout (keys in alphabetical order):
 
 ```json
 {
-  "message": { "name": "Transfer", "tag": 2, "hex": "02…" },
-  "root": { "account": "J3q2…", "program": "B6Es…" },
   "actors": [
-    { "account": "J3q2…", "program": "B6Es…", "authorizes": true,  "private": false, "pda": false, "reason": "root" },
-    { "account": "rdey…", "program": "B6Es…", "authorizes": false, "private": false, "pda": false, "reason": "field `to`" }
+    { "account": "J3q2…", "authorizes": true,  "pda": false, "private": false, "program": "B6Es…", "reason": "root" },
+    { "account": "rdey…", "authorizes": false, "pda": false, "private": false, "program": "B6Es…", "reason": "field `to`" }
   ],
-  "signers": ["J3q2…"],
   "fee_payer": null,
+  "message": { "hex": "02…", "name": "Transfer", "tag": 2 },
   "private": false,
-  "seal": [],
   "recover": [],
-  "recover_bound": []
+  "recover_bound": [],
+  "root": { "account": "J3q2…", "program": "B6Es…" },
+  "seal": [],
+  "signers": ["J3q2…"]
 }
 ```
 
@@ -422,8 +433,8 @@ fi
 spel tx <HASH> [--wait] [--format text|json]
 ```
 
-Looks up a transaction by its hash (what `send`, `submit`, `transfer` and the loader commands
-print) and shows what it did:
+Looks up a transaction by its hash (64 hex characters, optionally `0x`: what `send`, `submit`
+and `transfer` print) and shows what it did:
 
 ```text
 $ spel tx 3f9c…e2a1
@@ -443,20 +454,21 @@ fee       paid by alice (J3q2…), at most 2100 (gas limit 300, tip 0)
 - **Status:** `applied`, or `reverted`: included and charged its fee, with nothing else applied.
   The Bedrock status is the block's settlement on the base layer.
 - **The call** is decoded through the IDL of the `spel.toml` program it calls, else `--idl`
-  (refused when it names another `spel.toml` program, as in [`send`](#send)); without one the
-  message is shown as hex.
+  (not used when the call is to another `spel.toml` program than the IDL names, as in
+  [`send`](#send)); without one the message is shown as hex.
 - **A privacy-preserving transaction** shows what its proof makes public: its public root call,
-  if it starts with one (a private call shows none), its public actors and signers, and how many
-  private actions, sealed messages, recovery bindings and boundary crossings it carries. Their
-  contents are encrypted.
+  if it starts with one (a private call shows none), its public actors and signers, its fee's
+  refund account, and how many private actions, sealed messages, recovery bindings and boundary
+  crossings it carries. Their contents are encrypted.
 - **`--wait`** waits for a transaction that isn't included yet; without it, one that isn't in a
   block fails.
 
 `--format json` prints an object with `hash`, `block`, `status`, `bedrock`, `kind` (`public` or
 `private`), `root` (`account`, `label`, `program`, `program_name`, `message_hex`, and `message`:
-`name`, `fields` and `idl`, or `error`, or `null`), `actors`, `signers` (with `nonce`), `fee`
-(`account`, `max_fee`, `gas_limit`, `tip`; for a private transaction `refund_to`), and `private`
-(the counts, or `null`).
+`name`, `fields` and `idl`, or `error`, or `null`), `actors` (`account`, `label`, `program`,
+`program_name`, `authorized`), `signers` (with `nonce`), `fee` (`account`, `label`, `max_fee`,
+`gas_limit`, `tip`; for a private transaction only `refund_to`; `null` when fee-exempt), and
+`private` (`actions`, `sealed_messages`, `recovery_bindings`, `boundary_crossings`, or `null`).
 
 | exit | meaning |
 | --- | --- |
@@ -475,13 +487,15 @@ spel [--idl <IDL>] [--program <P>] inspect <ACCOUNT>[@<PROGRAM>] [--type <TYPE>]
 spel --idl <IDL> inspect <anything> --data <HEX> [--type <TYPE>]
 ```
 
-- **With a program** (`@PROGRAM`, else `--program`, else the `spel.toml` program named like the
-  IDL): prints the actor's state decoded as the IDL's state type, or as `--type`. An actor with
+- **With a program** (`@PROGRAM`, else `--program`, else the `spel.toml` program selected
+  without `--program`, else the `spel.toml` program named like the IDL): prints the actor's
+  state decoded as the IDL's state type, or as `--type`. An actor with
   no state prints `null` (and "no state" on stderr). Without an IDL the state is printed as hex.
   An IDL with several `state_types` prints hex too, listing them on stderr:
   the bytes don't say which one the actor holds, so pick one with `--type`.
-- **Without a program:** lists every program holding state on the account, keyed by `spel.toml`
-  name or program id, as hex:
+- **Without a program** (none of the above; a `spel.toml` with one program always gives one):
+  lists every program holding state on the account, keyed by `spel.toml` name or program id, as
+  hex:
 
   ```bash
   $ spel inspect alice
@@ -498,9 +512,10 @@ spel --idl <IDL> inspect <anything> --data <HEX> [--type <TYPE>]
 
 Decoding consumes every byte: leftover bytes are an error, so a wrong type doesn't decode
 silently. The JSON follows the core types' serde form, with two differences: `u64`/`u128`
-(and `i64`/`i128`) are strings so JSON readers keep their precision, and fixed byte arrays
-are hex. Account ids are base58. Enums are `{"Variant": value}` (a unit variant is just
-`"Variant"`); a tuple variant with one field holds that value, with several an array.
+(and `i64`/`i128`) are strings so JSON readers keep their precision, and byte arrays (`[u8; N]`
+and `Vec<u8>`) and `program_id` are hex. Account ids are base58. Enums are `{"Variant": value}`
+(a unit variant is just `"Variant"`); a tuple variant with one field holds that value, with
+several an array.
 
 ```bash
 $ spel --program token inspect alice
@@ -523,7 +538,8 @@ spel --idl token.json encode transfer --to <ACCOUNT_ID> --amount 300
 # 02<32-byte to><u128 LE amount>
 ```
 
-Fields take the same values as in `send`, except that wallet labels don't resolve.
+Fields take the same values as in `send`, except that wallet labels and `keys:<FILE>` don't
+resolve.
 
 ---
 
@@ -622,7 +638,8 @@ Deploys a program through LEZ's `program_loader`: creates a fresh header account
 segment accounts the binary needs in the wallet, uploads the binary, and prints the program's
 address (the header account) on stdout; progress goes to stderr, so
 `ADDR=$(spel deploy … )` works. `BINARY` defaults to the `spel.toml` program's `binary`.
-`--fee-payer` must be a funded account in the wallet, since the new accounts hold nothing.
+`--fee-payer` must be a funded account in the wallet, given by its id (base58 or hex, not a
+label), since the new accounts hold nothing.
 `--immutable` marks the program as one that can't be upgraded later.
 
 Each deploy produces a new address, which `deploy` records in `spel.toml`: in the entry whose
@@ -670,8 +687,10 @@ spel [--program <NAME|ADDRESS>] finalize --fee-payer <ACCOUNT>
 ```
 
 Makes a deployed program immutable without changing its code: the header is rewritten with
-its current segment chain and `immutable` set. No upgrade is possible afterwards. The same
-checks as `upgrade` apply (a mutable program, its header key in this wallet).
+its current segment chain and `immutable` set. No upgrade is possible afterwards. The program
+is `--program`, else the `spel.toml` program's `address`. The same checks as `upgrade` apply (a
+mutable program, its header key in this wallet). It takes no binary. The address goes to stdout,
+progress to stderr.
 
 ---
 
@@ -716,18 +735,25 @@ Prints the ImageID of a packaged guest binary (the R0BF `.bin`, not the raw ELF 
 raw ELF is recognised and reported). The ImageID identifies the code; it is **not** the
 program's address, which `spel deploy` prints.
 
+`text` (the default) prints, per binary, its path, the ImageID as eight `u32`s in decimal and in
+hex, and as 64 hex characters (the little-endian bytes of the words). `hex` prints only the
+64 hex characters, one line per binary. `json` prints an object per binary (an array of them
+for several) with `path`, `program_id_decimal`, `program_id_hex` and `image_id_hex`. A file
+that can't be read or isn't a program binary is reported on stderr and skipped.
+
 ---
 
 ## `pda`
 
 ```bash
-spel --program <ADDRESS> pda <SEED> [SEED]...
+spel --program <NAME|ADDRESS> pda <SEED> [SEED]...
 ```
 
-Derives a public PDA of the program: `AccountId::for_public_pda(program, seed)`. Each seed is
-64 hex characters (32 bytes, optionally `0x`), `account:<ACCOUNT>` (that account's id; a label
-resolves through the wallet), or a string of at most 32 bytes, zero-padded. Several seeds are
-combined as `SHA-256(seed1 ‖ seed2 ‖ …)`. Programs document their own seeds; the IDL has none.
+Derives a public PDA of the program (`--program`, else the `spel.toml` program):
+`AccountId::for_public_pda(program, seed)`. Each seed is 64 hex characters (32 bytes,
+optionally `0x`), `account:<ACCOUNT>` (that account's id; a label resolves through the wallet),
+or a string of at most 32 bytes, zero-padded. One seed is used as is; several are combined as
+`SHA-256(seed1 ‖ seed2 ‖ …)`. Programs document their own seeds; the IDL has none.
 
 ### Private PDAs
 
@@ -791,8 +817,9 @@ is "declared public but not admitted"). Program custody accounts are funded this
 ```bash
 spel --program payroll transfer --from alice --to pda:account:boss --amount 1000
 ```
- Private sides make it a privacy-preserving transaction. It prints the
-hash on stdout and waits for the block; a revert exits `2`.
+
+Private sides make it a privacy-preserving transaction. It waits for the block, then prints the
+hash on stdout; a revert exits `2`.
 
 ---
 
@@ -800,16 +827,18 @@ hash on stdout and waits for the block; a revert exits `2`.
 
 | IDL type | CLI value |
 | --- | --- |
-| `u8` … `u128`, `i8` … `i128` | decimal |
-| `bool` | `true` / `false` (a bare flag means `true`) |
+| `u8`, `u32`, `u64`, `u128`, `i8` … `i128` | decimal (`u16` isn't supported) |
+| `bool` | `true` / `false` (also `1`/`0`, `yes`/`no`; a bare flag means `true`) |
 | `string` | as is |
-| `account_id` | base58 or hex; in `send` also a wallet label |
-| `program_id` | eight comma-separated `u32`s |
-| `[u8; N]` | 2N hex characters, or a string of at most N bytes (right-padded) |
+| `account_id` | base58 or hex, optionally `Public/`/`Private/`; in `send` also a wallet label or `keys:<FILE>` |
+| `program_id` | eight comma-separated `u32`s, 64 hex characters, or base58 |
+| `[u8; N]` | 2N hex characters (optionally `0x`), or a string of at most N bytes (right-padded) |
+| `[u32; N]` | N comma-separated `u32`s |
 | `Vec<u8>`, `Vec<u32>`, `Vec<u64>`, `Vec<u128>`, `Vec<bool>` | comma-separated: `1,2,3` |
-| `Vec<[u8; 32]>`, `Vec<account_id>` | comma-separated base58 or hex ids |
+| `Vec<[u8; 32]>`, `Vec<account_id>` | comma-separated base58 or hex ids (in `send`, `Vec<account_id>` also labels and `keys:<FILE>`) |
+| `Vec<[u8; N]>` | comma-separated, 2N hex characters each |
 | `Vec<string>` | repeat the flag: `--tag a --tag b` |
-| `Option<T>` | the value, or `none` |
+| `Option<T>` | the value, or `none` (or `null`) |
 | struct | JSON object keyed by field name; a tuple struct takes a JSON array |
 | enum | the variant name for a unit variant, or `{"Variant": {…fields}}` |
 
