@@ -1,4 +1,4 @@
-## Unreleased (private calls, on LEZ v0.4.0-rc6)
+## v0.8.0 (2026-11-30)
 
 ### 💥 Breaking Changes
 

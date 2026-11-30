@@ -7525,7 +7525,7 @@ dependencies = [
 
 [[package]]
 name = "spel"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base58",
@@ -7554,11 +7554,11 @@ dependencies = [
 
 [[package]]
 name = "spel-attrs"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "spel-framework-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base58",
  "borsh",
