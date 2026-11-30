@@ -72,7 +72,9 @@ authority. `send` refuses a `--signer` whose key the wallet lacks before sending
 
 ### The fee payer can be anyone in the wallet
 
-`--fee-payer` may be outside the access list, but the wallet must hold its key. A private call's
+`--fee-payer` may be outside the access list, but the wallet must hold its key. A public payer
+whose account is also in the call (a field's actor) must be a `--signer`/`--co-signer` too, or
+`send` refuses it: its signature would authorize that actor. A private call's
 payer is an owned private account; without a private `--signer` or `--fee-payer`, the wallet
 picks one of its own. Accounts created by `spel deploy` (headers, segments) are in the wallet
 but hold nothing. `deploy`, `upgrade` and `finalize` read `--fee-payer` as an account id: a

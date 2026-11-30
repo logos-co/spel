@@ -104,6 +104,10 @@
 - `u16` message fields, and `Vec`s of `u16` or signed integers, couldn't be encoded (a "type
   mismatch"); they now are. A bad element in a `Vec<u8>` or `Vec<u32>` value is an error naming
   it: in a `Vec<u32>` it used to be skipped, encoding a shorter list than was given.
+- `send --export` with a `--fee-payer` whose account was also an actor of the call (a field's,
+  say) exported a transaction that authorized that actor, while the guardrail and the file's
+  summary showed it unsigned; the direct path's wallet refuses this. `send` now refuses such a
+  payer unless it's a `--signer` or `--co-signer`.
 - `spel program-id` exits `1` when a file can't be read or isn't a program binary (it exited
   `0`). `spel program-info --verify NAME` verifies NAME instead of reading it as the binary.
   A `[program]` spel.toml table is named by its IDL's `name` (it had no name, so `tx` showed a

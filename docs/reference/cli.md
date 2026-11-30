@@ -188,7 +188,10 @@ A signer whose key the wallet doesn't hold is refused before anything is sent.
 `--fee-payer` names the paying account; it may be outside the access list, and authorizes only
 the fee. The wallet must hold its key, which `send` checks before sending. A public call's
 payer is a public account, which co-signs; without `--fee-payer` the wallet picks a funded
-signer. A private call's fee is paid in the proof by an owned private account (not a PDA);
+signer. A public payer's signature authorizes every actor of its account, so a payer whose
+account is in the call (a field's actor, say) must also be a `--signer` or `--co-signer`:
+otherwise `send` refuses it, `--export` included, rather than grant that actor authority the
+guardrail doesn't show. A private call's fee is paid in the proof by an owned private account (not a PDA);
 without `--fee-payer` the wallet picks an authorized private account (a private `--signer`), or
 failing that one of its own that can pay, and the guardrail says so. If none can, `send` fails
 and suggests `--signer` or `--fee-payer`.

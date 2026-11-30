@@ -625,6 +625,7 @@ fn prepare(
     }
     // A public transaction's fee is paid by a public account, a private one's (in the proof) by a
     // private account of this wallet.
+    let fee_payer_arg = fee_payer.unwrap_or_default();
     let fee_payer = fee_payer
         .map(|raw| match (names.account_with_privacy(raw)?, private) {
             (AccountIdWithPrivacy::Public(id), false)
@@ -662,6 +663,22 @@ fn prepare(
         // A private signer authorizes with its key, not a signature.
         planned.signs &= !planned.private;
         planned.pda = planned.private && names.is_private_pda(planned.account);
+    }
+    // A public transaction's payer signs it, and a signature authorizes every actor of its
+    // account. So a payer with an actor here that isn't a signer's would hand that actor
+    // authority the plan doesn't show. The wallet refuses it when sending directly ("a
+    // non-signing account"); an exported transaction would carry it.
+    if let Some(payer) = fee_payer.filter(|_| !private) {
+        let signs = signers.contains(&payer) || co_signers.contains(&payer);
+        if let Some(planned) = list.iter().find(|p| p.account == payer && !signs) {
+            let raw = fee_payer_arg;
+            return Err(format!(
+                "--fee-payer {raw}: its account is also in this call ({}), without signing. The \
+                 payer's signature would authorize that actor too: add --signer {raw}, or pay \
+                 from another account",
+                planned.reason
+            ));
+        }
     }
     Ok(Prepared {
         message_name: message.name.clone(),
@@ -2181,6 +2198,33 @@ mod tests {
                 .expect("refused");
             assert!(error.contains("a private call's fee is paid in the proof"));
             assert!(prepared(&private_call, Some(&format!("Private/{}", hex(4)))).is_ok());
+        }
+
+        #[test]
+        fn a_fee_payer_with_an_unsigned_actor_is_refused() {
+            // bob (2) is the `--to` field's actor; paying from bob would authorize it.
+            let call = format!(
+                "--root {}@{} --signer {} -- transfer --to {} --amount 1",
+                hex(1),
+                hex(9),
+                hex(1),
+                hex(2)
+            );
+            let error = prepared(&call, Some(&hex(2))).err().expect("refused");
+            assert!(error.contains("without signing"), "{error}");
+            assert!(error.contains("field `to`"), "{error}");
+            // As a signer, or with no actor in the call, it pays.
+            let signed = format!(
+                "--root {}@{} --signer {} --signer {} -- transfer --to {} --amount 1",
+                hex(1),
+                hex(9),
+                hex(1),
+                hex(2),
+                hex(2)
+            );
+            assert!(prepared(&signed, Some(&hex(2))).is_ok());
+            assert!(prepared(&call, Some(&hex(4))).is_ok());
+            assert!(prepared(&call, Some(&hex(1))).is_ok());
         }
 
         /// alice (public) pays bob, known by his keys, with a recovery binding.
