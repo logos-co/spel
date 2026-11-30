@@ -214,7 +214,10 @@ build: ## Build the guest binary
 	@echo "✅ {bin_dir}/{snake}.bin"
 
 idl: ## Generate the IDL from the core crate (spel.toml names everything)
-	$(SPEL) generate-idl > {snake}-idl.json
+	@# Into a temporary file first: the shell truncates the target before spel runs, so a failed
+	@# generation would leave an empty IDL.
+	$(SPEL) generate-idl > {snake}-idl.json.tmp
+	@mv {snake}-idl.json.tmp {snake}-idl.json
 	@echo "✅ {snake}-idl.json"
 
 deploy: ## Deploy the guest; spel deploy records its address in spel.toml
@@ -535,6 +538,25 @@ mod tests {
                 spel_tag: Some("v1".into()),
                 ..InitArgs::default()
             }
+        );
+    }
+
+    #[test]
+    fn make_idl_writes_through_a_temporary_file() {
+        let parsed = parse_args(&args("my-x --spel-tag v1")).unwrap();
+        let files = scaffold("my-x", "my_x", &parsed).unwrap();
+        let (_, makefile) = files.iter().find(|(path, _)| path == "Makefile").unwrap();
+        assert!(
+            makefile.contains("generate-idl > my_x-idl.json.tmp"),
+            "{makefile}"
+        );
+        assert!(
+            makefile.contains("mv my_x-idl.json.tmp my_x-idl.json"),
+            "{makefile}"
+        );
+        assert!(
+            !makefile.contains("generate-idl > my_x-idl.json\n"),
+            "{makefile}"
         );
     }
 

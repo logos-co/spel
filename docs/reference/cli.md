@@ -854,5 +854,8 @@ hash on stdout; a revert exits `2`.
 | struct | JSON object keyed by field name; a tuple struct takes a JSON array |
 | enum | the variant name for a unit variant, or `{"Variant": {…fields}}` |
 
+Only a `Vec<string>` flag repeats; any other field given twice is an error rather than the last
+value winning.
+
 Inside JSON, strings are given as JSON strings and everything else in its JSON form:
 `'{"kind":"B","uri":"ipfs://x","owner":"none"}'`.

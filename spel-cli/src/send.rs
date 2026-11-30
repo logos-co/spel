@@ -672,11 +672,16 @@ fn prepare(
         let signs = signers.contains(&payer) || co_signers.contains(&payer);
         if let Some(planned) = list.iter().find(|p| p.account == payer && !signs) {
             let raw = fee_payer_arg;
+            let from = if planned.reason == "root" {
+                "--root"
+            } else {
+                planned.reason.as_str()
+            };
             return Err(format!(
-                "--fee-payer {raw}: its account is also in this call ({}), without signing. The \
-                 payer's signature would authorize that actor too: add --signer {raw}, or pay \
+                "--fee-payer {raw}: ({raw}, {}) is an actor of this call, from {from}, and doesn't \
+                 sign. The payer's signature would authorize it too: add --signer {raw}, or pay \
                  from another account",
-                planned.reason
+                names.program_name(planned.program)
             ));
         }
     }
@@ -2211,8 +2216,8 @@ mod tests {
                 hex(2)
             );
             let error = prepared(&call, Some(&hex(2))).err().expect("refused");
-            assert!(error.contains("without signing"), "{error}");
-            assert!(error.contains("field `to`"), "{error}");
+            assert!(error.contains("doesn't sign"), "{error}");
+            assert!(error.contains("from field `to`"), "{error}");
             // As a signer, or with no actor in the call, it pays.
             let signed = format!(
                 "--root {}@{} --signer {} --signer {} -- transfer --to {} --amount 1",

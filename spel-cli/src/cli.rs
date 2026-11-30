@@ -185,6 +185,19 @@ pub fn encode_message(
             if matches!(vec.as_ref(), IdlType::Primitive(p) if p == "string"));
         let value = if is_string_vec {
             parse_string_vec(values)
+        } else if values.len() > 1 {
+            // Only a Vec<string> repeats its flag; anything else takes one value (a list
+            // comma-separated). Keeping the last would drop the others without a word.
+            return Err(format!(
+                "--{flag} given {} times, but {} takes one value{}",
+                values.len(),
+                idl_type_display(&field.type_),
+                if matches!(field.type_, IdlType::Vec { .. }) {
+                    format!(": comma-separate the list (`--{flag} a,b`)")
+                } else {
+                    String::new()
+                }
+            ));
         } else {
             parse_value(last, &field.type_, &idl.types).map_err(|e| format!("--{flag}: {e}"))?
         };

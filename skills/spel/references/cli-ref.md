@@ -217,7 +217,7 @@ one seed is the seed, several are SHA-256'd together. `transfer`: `--to` also ta
 | `[u8; N]` | hex (2N chars) or a string ≤ N bytes |
 | `Vec<u8\|u32\|u64\|u128\|bool>` | `1,2,3` |
 | `Vec<[u8; 32]>`, `Vec<account_id>` | comma-separated ids (labels, `keys:FILE` in `send`) |
-| `Vec<string>` | repeat the flag |
+| `Vec<string>` | repeat the flag (the only one that repeats; others given twice are an error) |
 | struct | JSON object: `'{"standard":"Simple","uri":"ipfs://x","creators":"me"}'` |
 | enum | `Variant` or `{"Variant": {…}}` |
 

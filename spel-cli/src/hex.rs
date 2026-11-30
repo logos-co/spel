@@ -5,6 +5,10 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
+    // Slicing by byte index below needs single-byte characters; anything else isn't hex anyway.
+    if let Some((i, c)) = hex.char_indices().find(|(_, c)| !c.is_ascii()) {
+        return Err(format!("Invalid hex at position {i}: '{c}'"));
+    }
     if hex.len() % 2 != 0 {
         return Err(format!("Hex string has odd length: {}", hex.len()));
     }
@@ -33,6 +37,13 @@ pub fn parse_account_id(input: &str) -> Result<([u8; 32], bool), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_ascii_hex_is_an_error_not_a_panic() {
+        let error = hex_decode("aéb").unwrap_err();
+        assert!(error.contains("position 1"), "{error}");
+        assert_eq!(hex_decode("0aff").unwrap(), vec![0x0a, 0xff]);
+    }
 
     fn test_hex() -> String {
         // Use 0x prefix to force hex (not base58) decoding

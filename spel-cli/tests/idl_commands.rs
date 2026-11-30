@@ -242,3 +242,42 @@ fn program_id_fails_on_a_file_that_isnt_a_program() {
     let out = spel(&["program-id", "/nonexistent/program.bin"]);
     assert_eq!(out.status.code(), Some(1));
 }
+
+#[test]
+fn a_repeated_flag_for_a_one_value_field_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("group.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "version": "2",
+            "name": "group",
+            "messages": [{"name": "Set", "tag": 0, "fields": [
+                {"name": "members", "type": {"vec": "account_id"}}
+            ]}],
+            "types": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let idl = path.to_string_lossy();
+    let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+    // Keeping only the last would send a one-member list.
+    let out = spel(&[
+        "--idl",
+        &idl,
+        "encode",
+        "set",
+        "--members",
+        &a,
+        "--members",
+        &b,
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("given 2 times"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("comma-separate"), "{}", stderr(&out));
+    let both = format!("{a},{b}");
+    let out = spel(&["--idl", &idl, "encode", "set", "--members", &both]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), format!("0002000000{a}{b}"));
+}

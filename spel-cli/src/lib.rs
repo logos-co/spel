@@ -982,23 +982,35 @@ fn sign_idl(
         .and_then(|path| exchange::TxFile::load(path).ok())
         .and_then(|file| file.message().ok())
         .map(|message| message.execution.root.to.program_account_id);
-    let from_config = config.and_then(|(path, cfg)| {
-        let root_program = root_program?;
-        let (_, program) = cfg.programs.as_ref()?.iter().find(|(_, program)| {
-            program
+    let from_config = config.and_then(|config| config_idl_path(config, root_program?));
+    from_config.or_else(|| explicit.map(str::to_owned))
+}
+
+/// The IDL path of the spel.toml program at `program`: a `[programs.<name>]` entry, or the
+/// `[program]` table.
+fn config_idl_path(
+    (path, cfg): &(std::path::PathBuf, SpelConfig),
+    program: lee::AccountId,
+) -> Option<String> {
+    let entry = cfg
+        .programs
+        .iter()
+        .flatten()
+        .map(|(_, entry)| entry)
+        .chain(cfg.program.iter())
+        .find(|entry| {
+            entry
                 .address
                 .as_deref()
                 .and_then(|address| hex::decode_bytes_32(address).ok())
-                .is_some_and(|bytes| lee::AccountId::new(bytes) == root_program)
+                .is_some_and(|bytes| lee::AccountId::new(bytes) == program)
         })?;
-        Some(
-            path.parent()?
-                .join(program.idl.as_ref()?)
-                .to_string_lossy()
-                .to_string(),
-        )
-    });
-    from_config.or_else(|| explicit.map(str::to_owned))
+    Some(
+        path.parent()?
+            .join(entry.idl.as_ref()?)
+            .to_string_lossy()
+            .to_string(),
+    )
 }
 
 /// The global options that take a value, short forms included.
@@ -1291,6 +1303,26 @@ mod tests {
         let config: SpelConfig =
             toml::from_str(&format!("[program]\naddress = \"{address}\"")).unwrap();
         assert!(config_programs(Some(&(path, config))).is_empty());
+    }
+
+    #[test]
+    fn a_programs_idl_is_found_by_its_address_in_either_table() {
+        let path = std::path::PathBuf::from("/p/spel.toml");
+        let address = "ab".repeat(32);
+        let program = lee::AccountId::new([0xab; 32]);
+        for table in ["[program]", "[programs.counter]"] {
+            let config: SpelConfig = toml::from_str(&format!(
+                "{table}\naddress = \"{address}\"\nidl = \"counter.json\""
+            ))
+            .unwrap();
+            let config = (path.clone(), config);
+            assert_eq!(
+                config_idl_path(&config, program).as_deref(),
+                Some("/p/counter.json"),
+                "{table}"
+            );
+            assert_eq!(config_idl_path(&config, lee::AccountId::new([1; 32])), None);
+        }
     }
 
     #[test]

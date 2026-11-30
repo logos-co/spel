@@ -126,6 +126,13 @@
 - A transaction that landed is reported even when the wallet's private sync after it fails:
   `send`, `transfer` and `submit` exited `1` without printing the hash. They now print it, and
   `send` and `transfer` warn to run `wallet account sync-private`; `submit` no longer syncs.
+- A message field given twice, other than a `Vec<string>`, kept only the last value: a list
+  flag repeated (`--members A --members B`) sent a one-element list. It is now an error, and
+  for a list it points to the comma-separated form. A hex value with a non-ASCII character is
+  an error instead of a panic. `spel sign` finds the IDL of a program in a `[program]` table,
+  not only in `[programs.*]`. `make idl` in a scaffolded project writes to a temporary file
+  first, so a failed generation no longer leaves an empty IDL behind. The `--fee-payer` refusal
+  above names where the unsigned actor came from (`--root`, `--actor`, a field).
 - `spel deploy` counts program_loader segments over a packaged binary's user ELF, as the loader
   does, instead of the whole `.bin`, which could ask for one segment too many and fail.
 
