@@ -1,13 +1,14 @@
 //! IDL type-aware value parsing from CLI strings.
 
 use crate::hex::{hex_decode, hex_encode};
-use spel_framework_core::idl::{IdlType, IdlTypeDef};
+use spel_framework_core::idl::{IdlField, IdlType, IdlTypeDef};
 
 /// A parsed CLI value with type information preserved.
 #[derive(Debug, Clone)]
 pub enum ParsedValue {
     Bool(bool),
     U8(u8),
+    U16(u16),
     U32(u32),
     U64(u64),
     U128(u128),
@@ -24,6 +25,7 @@ pub enum ParsedValue {
     Seq(Vec<ParsedValue>),      // Vec<u64> / Vec<u128> / Vec<bool>, one element per entry
     None,                       // Option::None
     Some(Box<ParsedValue>),     // Option::Some
+    Struct(Vec<(String, IdlType, ParsedValue)>),
     EnumVariant {
         name: String,
         index: u32,
@@ -37,6 +39,7 @@ impl std::fmt::Display for ParsedValue {
         match self {
             ParsedValue::Bool(v) => write!(f, "{}", v),
             ParsedValue::U8(v) => write!(f, "{}", v),
+            ParsedValue::U16(v) => write!(f, "{}", v),
             ParsedValue::U32(v) => write!(f, "{}", v),
             ParsedValue::U64(v) => write!(f, "{}", v),
             ParsedValue::U128(v) => write!(f, "{}", v),
@@ -87,12 +90,29 @@ impl std::fmt::Display for ParsedValue {
                     write!(f, "{} {{ {} }}", name, parts.join(", "))
                 }
             },
+            ParsedValue::Struct(fields) => {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|(n, _, v)| format!("{}: {}", n, v))
+                    .collect();
+                write!(f, "{{ {} }}", parts.join(", "))
+            },
             ParsedValue::Raw(s) => write!(f, "{}", s),
         }
     }
 }
 
+/// Little-endian `u32` limbs of `bytes`, four bytes each (a trailing partial limb is dropped).
+fn le_u32_limbs(bytes: &[u8]) -> Vec<u32> {
+    let (limbs, _) = bytes.as_chunks::<4>();
+    limbs.iter().map(|limb| u32::from_le_bytes(*limb)).collect()
+}
+
 /// Parse a CLI string value according to its IDL type.
+///
+/// # Errors
+///
+/// When `raw` isn't a valid value of `ty`, or `ty` names a type the IDL doesn't define.
 pub fn parse_value(raw: &str, ty: &IdlType, types: &[IdlTypeDef]) -> Result<ParsedValue, String> {
     match ty {
         IdlType::Primitive(p) => parse_primitive(raw, p),
@@ -121,11 +141,15 @@ fn parse_defined(raw: &str, name: &str, types: &[IdlTypeDef]) -> Result<ParsedVa
         .iter()
         .find(|t| t.name == name)
         .ok_or_else(|| format!("type '{name}' not found in the IDL's type section"))?;
-    if def.kind != "enum" {
-        return Err(format!(
-            "'{name}' is {}; only enum arguments are supported for now",
-            def.kind,
-        ));
+    if def.kind == "struct" {
+        let json: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| format!("expected a JSON object for struct '{name}': {e}"))?;
+        return Ok(ParsedValue::Struct(parse_json_fields(
+            &json,
+            &def.fields,
+            name,
+            types,
+        )?));
     }
 
     // Bare word
@@ -143,17 +167,22 @@ fn parse_defined(raw: &str, name: &str, types: &[IdlTypeDef]) -> Result<ParsedVa
     }
 
     // JSON object
-    let json: serde_json::Value = serde_json::from_str(raw).map_err(|_| {
+    // Neither a variant name nor JSON: the JSON error says less than the list of variants.
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(raw) else {
         let names: Vec<&str> = def.variants.iter().map(|v| v.name.as_str()).collect();
-        format!(
+        return Err(format!(
             "expected one of [{}] or a JSON object for '{name}'",
             names.join(", ")
-        )
-    })?;
-    let obj = json.as_object().filter(|o| o.len() == 1).ok_or_else(|| {
-        "expected a JSON object with exactly one key (the variant name)".to_string()
-    })?;
-    let (variant_name, payload) = obj.iter().next().expect("len checked above");
+        ));
+    };
+    let (variant_name, payload) = match json.as_object().map(|o| (o.len(), o.iter().next())) {
+        Some((1, Some(entry))) => entry,
+        _ => {
+            return Err(
+                "expected a JSON object with exactly one key (the variant name)".to_string(),
+            )
+        },
+    };
 
     let (index, variant) = def
         .variants
@@ -162,15 +191,30 @@ fn parse_defined(raw: &str, name: &str, types: &[IdlTypeDef]) -> Result<ParsedVa
         .find(|(_, v)| &v.name == variant_name)
         .ok_or_else(|| format!("'{variant_name}' is not a variant of '{name}'"))?;
 
-    // Fields in the IDL's declaration order, values pulled from the JSON by name.
-    let mut fields = Vec::new();
-    for field in &variant.fields {
-        let field_json = payload.get(&field.name).ok_or_else(|| {
-            format!(
-                "missing field '{}' for variant '{variant_name}'",
-                field.name
-            )
-        })?;
+    Ok(ParsedValue::EnumVariant {
+        name: variant.name.clone(),
+        index: index as u32,
+        fields: parse_json_fields(payload, &variant.fields, variant_name, types)?,
+    })
+}
+
+/// Parse `fields` from a JSON object keyed by field name, or from a JSON array for positional
+/// fields, in the IDL's declaration order.
+fn parse_json_fields(
+    json: &serde_json::Value,
+    fields: &[IdlField],
+    owner: &str,
+    types: &[IdlTypeDef],
+) -> Result<Vec<(String, IdlType, ParsedValue)>, String> {
+    let positional = fields.iter().all(IdlField::is_positional);
+    let mut parsed = Vec::new();
+    for (i, field) in fields.iter().enumerate() {
+        let field_json = if positional && json.is_array() {
+            json.get(i)
+        } else {
+            json.get(&field.name)
+        }
+        .ok_or_else(|| format!("missing field '{}' for '{owner}'", field.name))?;
         // parse_value expects the CLI's raw-string form: strings drop their
         // JSON quotes (hex stays hex), everything else keeps its JSON text.
         let field_raw = match field_json {
@@ -179,14 +223,9 @@ fn parse_defined(raw: &str, name: &str, types: &[IdlTypeDef]) -> Result<ParsedVa
         };
         let value = parse_value(&field_raw, &field.type_, types)
             .map_err(|e| format!("field '{}': {e}", field.name))?;
-        fields.push((field.name.clone(), field.type_.clone(), value));
+        parsed.push((field.name.clone(), field.type_.clone(), value));
     }
-
-    Ok(ParsedValue::EnumVariant {
-        name: variant.name.clone(),
-        index: index as u32,
-        fields,
-    })
+    Ok(parsed)
 }
 
 fn parse_primitive(raw: &str, prim: &str) -> Result<ParsedValue, String> {
@@ -195,6 +234,10 @@ fn parse_primitive(raw: &str, prim: &str) -> Result<ParsedValue, String> {
             .parse::<u8>()
             .map(ParsedValue::U8)
             .map_err(|e| format!("Invalid u8 '{}': {}", raw, e)),
+        "u16" => raw
+            .parse::<u16>()
+            .map(ParsedValue::U16)
+            .map_err(|e| format!("Invalid u16 '{}': {}", raw, e)),
         "u32" => raw
             .parse::<u32>()
             .map(ParsedValue::U32)
@@ -232,7 +275,7 @@ fn parse_primitive(raw: &str, prim: &str) -> Result<ParsedValue, String> {
         // input (base58 or 0x-hex) to canonical base58 and carry it as a string.
         "account_id" => {
             let bytes = crate::hex::decode_bytes_32(raw)?;
-            Ok(ParsedValue::Str(nssa::AccountId::new(bytes).to_string()))
+            Ok(ParsedValue::Str(lee::AccountId::new(bytes).to_string()))
         },
         "bool" => match raw {
             "true" | "1" | "yes" => Ok(ParsedValue::Bool(true)),
@@ -262,11 +305,7 @@ fn parse_program_id(raw: &str) -> Result<ParsedValue, String> {
         Ok(ParsedValue::U32Array(vals))
     } else if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
         let bytes = hex_decode(raw)?;
-        let mut vals = Vec::with_capacity(8);
-        for chunk in bytes.chunks(4) {
-            vals.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        Ok(ParsedValue::U32Array(vals))
+        Ok(ParsedValue::U32Array(le_u32_limbs(&bytes)))
     } else {
         // base58 (or 0x-prefixed hex) ImageID → little-endian u32 limbs, matching the bare-hex
         // branch above so all representations of the same ProgramId agree.
@@ -285,12 +324,13 @@ fn parse_program_id(raw: &str) -> Result<ParsedValue, String> {
                 raw
             ));
         }
-        let bytes = crate::hex::decode_bytes_32(raw).map_err(|_| {
-            format!(
+        // The decode error is about one form; this names all three.
+        let Ok(bytes) = crate::hex::decode_bytes_32(raw) else {
+            return Err(format!(
                 "Invalid ProgramId '{}': expected 8 comma-separated u32s, a 64-char hex ImageID, or base58",
                 raw
-            )
-        })?;
+            ));
+        };
         // Hex is unambiguous (fixed 64-char length, validated on decode); base58 is dense,
         // so require the decoded bytes to re-encode to exactly the input — rejecting
         // non-canonical / accidentally-32-byte-decodable strings rather than accepting them.
@@ -309,11 +349,7 @@ fn parse_program_id(raw: &str) -> Result<ParsedValue, String> {
                 ));
             }
         }
-        let mut vals = Vec::with_capacity(8);
-        for chunk in bytes.chunks(4) {
-            vals.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        Ok(ParsedValue::U32Array(vals))
+        Ok(ParsedValue::U32Array(le_u32_limbs(&bytes)))
     }
 }
 
@@ -348,8 +384,9 @@ fn parse_array(raw: &str, elem_type: &IdlType, size: usize) -> Result<ParsedValu
                         size
                     ));
                 }
-                let mut bytes = vec![0u8; size];
-                bytes[..str_bytes.len()].copy_from_slice(str_bytes);
+                // Right-padded with zeros.
+                let mut bytes = str_bytes.to_vec();
+                bytes.resize(size, 0);
                 Ok(ParsedValue::ByteArray(bytes))
             }
         },
@@ -409,29 +446,33 @@ fn parse_vec(raw: &str, elem_type: &IdlType) -> Result<ParsedValue, String> {
             },
             _ => Ok(ParsedValue::Raw(raw.to_string())),
         },
-        // Vec<u8> — comma-separated decimal values
+        // Vec<u8> / Vec<u32> — comma-separated decimal values. A bad element is an error naming
+        // it, not a fallback that the serializer would refuse or (for u32) skip.
         IdlType::Primitive(p) if p == "u8" => {
-            let bytes: Result<Vec<u8>, _> =
-                raw.split(',').map(|s| s.trim().parse::<u8>()).collect();
-            match bytes {
-                Ok(b) => Ok(ParsedValue::ByteArray(b)),
-                Err(_) => Ok(ParsedValue::Raw(raw.to_string())),
-            }
+            csv_elements(raw, p, |part| part.parse::<u8>()).map(ParsedValue::ByteArray)
         },
-        // Vec<u32> — comma-separated decimal values
         IdlType::Primitive(p) if p == "u32" => {
-            let vals: Result<Vec<u32>, _> =
-                raw.split(',').map(|s| s.trim().parse::<u32>()).collect();
-            match vals {
-                Ok(v) => Ok(ParsedValue::U32Array(v)),
-                Err(_) => Ok(ParsedValue::Raw(raw.to_string())),
-            }
+            csv_elements(raw, p, |part| part.parse::<u32>()).map(ParsedValue::U32Array)
         },
-        // Vec<u64> / Vec<u128> / Vec<bool> — comma-separated values, parsed element by
-        // element with the primitive parser. An empty (or whitespace-only) string is an
-        // empty list; an empty element inside a non-empty list (`"1,,2"`, `","`) is an
-        // error rather than being silently dropped.
-        IdlType::Primitive(p) if p == "u64" || p == "u128" || p == "bool" => {
+        // Vec of the other integers, bool and account_id — comma-separated values, parsed
+        // element by element with the primitive parser. An empty (or whitespace-only) string is
+        // an empty list; an empty element inside a non-empty list (`"1,,2"`, `","`) is an error
+        // rather than being silently dropped.
+        IdlType::Primitive(p)
+            if matches!(
+                p.as_str(),
+                "u16"
+                    | "u64"
+                    | "u128"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "bool"
+                    | "account_id"
+            ) =>
+        {
             if raw.trim().is_empty() {
                 return Ok(ParsedValue::Seq(Vec::new()));
             }
@@ -448,6 +489,29 @@ fn parse_vec(raw: &str, elem_type: &IdlType) -> Result<ParsedValue, String> {
         },
         _ => Ok(ParsedValue::Raw(raw.to_string())),
     }
+}
+
+/// The comma-separated elements of `raw`, each parsed with `parse`. An empty (or
+/// whitespace-only) string is an empty list; an empty or invalid element is an error naming its
+/// position.
+fn csv_elements<T, E: std::fmt::Display>(
+    raw: &str,
+    elem: &str,
+    parse: impl Fn(&str) -> Result<T, E>,
+) -> Result<Vec<T>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    raw.split(',')
+        .map(str::trim)
+        .enumerate()
+        .map(|(i, part)| {
+            if part.is_empty() {
+                return Err(format!("Element [{i}]: empty element in Vec<{elem}>"));
+            }
+            parse(part).map_err(|e| format!("Element [{i}]: invalid {elem} '{part}': {e}"))
+        })
+        .collect()
 }
 
 /// Build a `ParsedValue::StringVec` from one or more repeated `--flag <value>`
@@ -590,6 +654,64 @@ mod tests {
         IdlType::Vec {
             vec: Box::new(IdlType::Primitive(prim.to_string())),
         }
+    }
+
+    #[test]
+    fn a_u16_parses() {
+        let parsed = parse_value("65535", &IdlType::Primitive("u16".into()), &[]).unwrap();
+        assert!(matches!(parsed, ParsedValue::U16(u16::MAX)));
+        assert!(parse_value("65536", &IdlType::Primitive("u16".into()), &[]).is_err());
+    }
+
+    #[test]
+    fn vecs_of_every_integer_parse_element_by_element() {
+        for prim in ["u16", "i8", "i16", "i32", "i64", "i128"] {
+            match parse_value("1, 0,2", &vec_of(prim), &[]) {
+                Ok(ParsedValue::Seq(items)) => assert_eq!(items.len(), 3, "{prim}"),
+                other => panic!("Vec<{prim}>: {other:?}"),
+            }
+        }
+        assert!(parse_value("1,-1", &vec_of("i8"), &[]).is_ok());
+    }
+
+    #[test]
+    fn a_bad_element_in_a_vec_of_u8_or_u32_is_named() {
+        for prim in ["u8", "u32"] {
+            let error = parse_value("1,x,3", &vec_of(prim), &[]).unwrap_err();
+            assert!(
+                error.contains("Element [1]") && error.contains("'x'"),
+                "{prim}: {error}"
+            );
+            let error = parse_value("1,,3", &vec_of(prim), &[]).unwrap_err();
+            assert!(error.contains("empty element"), "{prim}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_empty_vec_of_u8_or_u32_is_an_empty_list() {
+        assert!(matches!(
+            parse_value("", &vec_of("u8"), &[]),
+            Ok(ParsedValue::ByteArray(b)) if b.is_empty()
+        ));
+        assert!(matches!(
+            parse_value(" ", &vec_of("u32"), &[]),
+            Ok(ParsedValue::U32Array(v)) if v.is_empty()
+        ));
+    }
+
+    #[test]
+    fn a_vec_of_account_ids_encodes_like_borsh() {
+        use lee_core::account::AccountId;
+        let (a, b) = (AccountId::new([1; 32]), AccountId::new([2; 32]));
+        let ty = vec_of("account_id");
+        let parsed = parse_value(&format!("{a},{b}"), &ty, &[]).expect("parses");
+        let bytes = crate::serialize::serialize_to_borsh(0, &[(&ty, &parsed)]).expect("encodes");
+        // The variant's tag, then the field.
+        let field = borsh::to_vec(&vec![[1_u8; 32], [2_u8; 32]]).unwrap();
+        assert!(
+            bytes.ends_with(&field) && bytes.len() - field.len() <= 4,
+            "{bytes:?}"
+        );
     }
 
     #[test]

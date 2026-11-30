@@ -1,257 +1,229 @@
 # CLI Reference
 
-Condensed cheatsheet for `spel` and `spel-client-gen`.
+Condensed cheatsheet for `spel`. The full reference is `docs/reference/cli.md`.
 
----
+## Invocation
 
-## Invocation syntax
-
-```
-spel <COMMAND> [ARGS]                  (with spel.toml)
-spel [OPTIONS] -- <COMMAND> [ARGS]     (without spel.toml)
+```bash
+spel [GLOBAL OPTIONS] <COMMAND> [ARGS]
 ```
 
-The `--` separator is required whenever global `OPTIONS` are mixed with a command that has its own `--flags`.
+Global options are read anywhere before a `--`; after it nothing is. Put `--` before `send`'s or
+`encode`'s message name so message fields stay the message's.
 
-## spel.toml (optional)
+| global option | meaning |
+| --- | --- |
+| `-i, --idl <FILE>` | IDL v2 file (overrides spel.toml) |
+| `-p, --program <NAME\|ADDRESS>` | spel.toml program (also loads its IDL) or a program address |
+| `--fee-payer <ACCOUNT>` | pays fees (`send`, `deploy`, `upgrade`, `finalize`); may be outside the access list; the wallet must hold its key; a private call's payer is an owned private account, or a public one that is a `--signer` of an actor in the call. `deploy`/`upgrade`/`finalize`: an id (base58/hex), not a label |
+| `-t, --type <TYPE>` | `inspect`: decode as this type |
+| `-d, --data <HEX>` | `inspect`: decode offline |
+| `--format <F>` | `program-id`: `text\|hex\|json`; `program-info`, `tx`: `text\|json` |
+| `--binary <FILE>` | a program's `.bin`, repeatable: local copies for private calls (matched by ImageID, else loaded from chain); `deploy`/`upgrade` take one; `program-info --verify`'s default |
 
-Place in project root to skip `--idl`/`--program` flags. Discovered by walking up from CWD.
+Accounts: base58, hex, `Public/<id>`, `Private/<id>`, or a wallet label. Programs: an address,
+a spel.toml name, or `native` (an account's balance). Actors: `ACCOUNT@PROGRAM`.
+
+## spel.toml
 
 ```toml
-[program]                 # single-program
-idl    = "my-idl.json"
-binary = "target/prog.bin"
+[programs.token]
+address = "<header account from spel deploy>"
+idl     = "artifacts/token-idl.json"
+binary  = "target/guest/token.bin"      # optional: deploy default; local copy for private calls
+core    = "programs/token/core"         # optional: the crate `generate-idl` reads
 
-# or
-
-[programs.game]           # multi-program; select with `--program game`
-idl    = "game-idl.json"
-binary = "target/game.bin"
-[programs.nft]
-idl    = "nft-idl.json"
-binary = "target/nft.bin"
+[programs.token.idl-gen]                # optional: generate-idl names; flags win
+message = "Message"
+state   = "TokenState"                  # or a list for several untagged state types
+events  = "event"
+# namespace = "token"                   # the IDL's name; default: the crate name minus `_core`
 ```
 
-Paths resolve relative to the `spel.toml` itself. `[program]` and `[programs]` are mutually exclusive.
-
-## Global Options
-
-| Option | Short | Description |
-|--------|-------|-------------|
-| `--idl <FILE>` | `-i` | IDL JSON file path (required if not in `spel.toml`) |
-| `--program <NAME\|HEX\|FILE>` | `-p` | Name from `spel.toml`, 64-char hex program ID, or path to ELF binary |
-| `--dry-run[=text\|json]` | | Resolve PDAs/accounts/nonces/ix-data and print without submitting (`text` default) |
-| `--bin-<NAME> <FILE>` | | Additional binary; auto-fills `--<NAME>-program-id` |
-| `--program-id <HEX>` | | Deprecated — use `--program <HEX>` |
-
----
+One `[programs.x]` (or an unnamed `[program]`, exclusive with `[programs]`) is selected
+automatically; with several, pass `--program <name>`. Only `[programs.<name>]` names work with
+`--program` and load `inspect`'s IDL; a `[program]` table goes by its IDL's `name` in output and
+in `send`'s `ACCOUNT@NAME`. `inspect ACCOUNT@<name>` loads that program's
+IDL unless `--idl` is given; `send --root A@<name>` doesn't: the IDL comes from `--idl` or
+`--program` (or the one program).
 
 ## Commands
 
-### init — Scaffold New Project
+### send
 
 ```bash
-spel init <project-name>
+spel --program token send --root alice --signer alice -- transfer --to bob --amount 300
+spel --program token send --root bob --signer bob --actor usdc -- burn --amount 20
+spel --program token send --root alice --signer alice --dry-run=json -- transfer --to bob --amount 1
 ```
 
-No `--idl` required. Creates full workspace with Makefile, core crate, guest binary, IDL generator, and CLI wrapper.
+| flag | meaning |
+| --- | --- |
+| `--root A[@P]` | receiving actor (required). Program: `@P`, else `--program` (or the one spel.toml program), else the spel.toml program named like the IDL |
+| `--actor A[@P]` | declare another actor (repeatable); replaces the field default for that account |
+| `--signer A[@P]` | authorize an account's declared actors, or with `@P` that one actor (repeatable): public signs, private uses the wallet's authorization key; the wallet must hold the key |
+| `--co-signer A` | a public signer whose key is in another wallet (repeatable); needs `--export` |
+| `--export FILE` | write the public transaction (fee measured, our signers signed) instead of sending |
+| `--seal D` / `--recover D` | a credit to private recipient `D` (a wallet account or `keys:FILE`), sealed (from private execution) or with a recovery binding (from public execution); makes the call private, except a `--recover` whose recipient is already bound on chain (then, with nothing else private, the call is public and a public account pays its fee; a dry run without a wallet counts it as unbound). A public recipient is refused: declare it, `--actor bob@token` |
+| `--no-auto-actors` | no actors from message fields (public) or from simulation (private) |
+| `--gas-limit N` | gas limit for this call |
+| `--dry-run[=json]` | print, don't send (works without a wallet on raw ids); not with `--export` |
 
-### inspect — Print ProgramId
+Message names: kebab-case, snake_case or the variant name. Fields: `--<field>` in kebab-case;
+unknown fields are refused. `spel --idl X encode <message> --help` shows a message (`spel --idl X
+-- <message> --help` too, unless the name is a spel command, like `transfer`).
+
+`--dry-run=json` (stdout): `message` {`name`, `tag`, `hex`}, `root` {`account`, `program`},
+`actors` [{`account`, `program`, `authorizes`, `private`, `pda`, `reason`}], `signers`,
+`fee_payer`, `private`, `seal`, `recover`, `recover_bound`.
+
+Private calls (a private actor, `--seal`, or a `--recover` to an unbound recipient): the programs they run are loaded
+from matching local binaries or the chain; only
+`--signer` authorizes, as in public calls (a private root or `--actor` alone can be credited,
+not debited; a private PDA only through its program's seed grant, so `--signer` refuses it);
+actors reached by sync messages are inferred from simulation and added without authority
+(`+ … reached in simulation`), a signer's account's too; a ninth one stops the send (exit 2)
+with the declaring command; an async credit's destination isn't inferred (declare
+`ACCOUNT@native`, or `--seal`/`--recover`, one per recipient). `keys:FILE` in an account field
+gives the program the id only; seal it explicitly.
 
 ```bash
-spel inspect <FILE> [FILE...]
+spel --program payroll send --root seat --signer seat -- open --treasury treasury --period-ms 60000
+spel --program payroll send --root seat --signer seat --seal keys:emp1.keys -- pay --employee keys:emp1.keys
+spel --program payroll send --root seat --signer seat --actor seat@native -- withdraw --amount 500
 ```
 
-No `--idl` required. Outputs decimal, hex, and ImageID formats for each binary.
+Exit codes: `0` included and changed (a private call whose wallet sync failed also exits `0`,
+without the diff); `2` nothing changed (refused in simulation and not sent, reason printed; a
+private call stopped before sending; reverted, fee charged; or included as a no-op); `1` error
+or not included. stdout: the transaction hash only (printed once included).
 
-```
-ProgramId (decimal): 12345,67890,...
-ProgramId (hex):     00003039,000109b2,...
-ImageID (hex bytes): 393000009b210100...    ← pass to `--program <HEX>`
-```
-
-### idl — Print IDL
+Several wallets: export, then two rounds of `sign` (every signature covers every signer's next
+key, so all next keys go in first), then submit.
 
 ```bash
-spel -i <IDL_FILE> idl
+spel send --root alice --co-signer alice --fee-payer payer --export tx.json -- increment --by 4   # wallet A: payer's next key
+spel sign tx.json [--yes]        # wallet B: shows the decoded message, adds alice's next key, alice signs
+spel sign tx.json [--yes]        # wallet A: the payer signs
+spel submit tx.json              # any wallet: 0 included, 2 reverted, 1 refused (unsigned, tampered)
 ```
 
-Pretty-prints the loaded IDL JSON.
+`sign` adds what its wallet can (next keys; signatures once every next key is in) and prints
+who's next; it refuses a stale file (a nonce moved), a signature that doesn't verify, and a
+wallet with nothing to add. The file is version 3. The payer (`--fee-payer`, else the first
+signer) signs too. Public calls only (a private call
+is refused); refused in simulation exits `2`, nothing written. `sign` without a terminal needs
+`--yes` (else exit `1`); it decodes with the root program's spel.toml IDL, else `--idl`. A file
+goes stale when a signer's nonce moves.
 
-### pda (IDL mode) — Compute PDA from IDL Seeds
+### inspect
 
 ```bash
-spel -i <IDL> -p <NAME|HEX|BIN> pda <ACCOUNT_NAME> [--<seed-arg> <value>]
+spel inspect alice@token                       # decoded state, or null
+spel --program token inspect alice             # same
+spel inspect alice                             # no program selected (no --program, IDL or single spel.toml program): {"<program>": "<hex>"} per program with state
+spel --idl token.json inspect x --data <hex>   # offline
+spel inspect usdc@token --type TokenDefinition
+spel --program payroll inspect treasury           # a private account: synced, then decrypted
+spel inspect seat@native                         # {"balance": "…"}
 ```
 
-Looks up account in IDL, resolves seeds, prints base58 address. (Dry-run / transaction output echoes the seed inputs on separate lines; the standalone `pda` subcommand does not.)
+Program: `@P`, else `--program` (or the one spel.toml program), else the spel.toml program
+named like the IDL; none: the listing. stdout: the decoded JSON, `null` for no state, hex
+without an IDL or with several state types and no `--type`. A private account is synced first;
+a private PDA must be registered.
+
+### encode
 
 ```bash
-# With spel.toml
-spel pda counter
-spel pda multisig_state --create-key 0a1b2c...
-
-# Without spel.toml
-spel -i idl.json -p abc...def pda counter
-spel -i idl.json -p abc...def pda vault --user-account EjR7...
-
-# List all PDAs
-spel -i idl.json pda
+spel --idl token.json encode transfer --to <id> --amount 300    # Borsh hex, no chain
 ```
 
-### pda (raw mode) — Compute PDA Without IDL
+### generate-idl
 
 ```bash
-spel --program <64-CHAR-HEX> pda <SEED1> [SEED2] ...
+spel generate-idl [<CRATE_DIR>] [--message <ENUM>] [--state <TYPE>]... [--events <MODULE>] [--namespace <NAME>]
+spel generate-idl --program token > artifacts/token-idl.json   # everything from spel.toml
 ```
 
-No `--idl` required. Each seed: 64-char hex → 32 raw bytes; otherwise UTF-8 zero-padded to 32 bytes. Multi-seed: `SHA-256(seed1 || seed2 || ...)`.
+Values not given come from the `--program` entry's `core` and `[idl-gen]` (or the default
+program when no `<CRATE_DIR>` is given). The IDL lists the state types in `state_types`;
+repeat `--state` (or give a list in `[idl-gen]`) for several untagged ones, and `inspect` then
+prints hex and the candidates until `--type` picks one. Without a named message enum, state
+type or events module, the ones the core crate marks are used (crate `spel-attrs`, inert
+attributes): `#[message]` on the enum, `#[state]` on the state types, `#[event]` on the trait
+the events implement. Names win, with a warning if they differ. No events module and no
+marked trait means no events. Markers behind a feature count too
+(`#[cfg_attr(feature = "idl", spel_attrs::message)]`, `spel-attrs` optional).
+
+### init
 
 ```bash
-spel --program abc...def pda my_state
-spel --program abc...def pda multisig_vault__ 0a1b2c3d...
+spel init my-counter [--lez-tag T | --lez-rev R] [--spel-tag T | --spel-rev R | --spel-path DIR] [--spel-git URL]
+cd my-counter && make build idl && make deploy FEE_PAYER=<funded>
 ```
 
-### Instruction Execution
+A counter: `<snake>_core` (markers behind feature `idl`), `<snake>_program` (handler, host
+tests), `guest/` (risc0, Docker build), spel.toml, Makefile (`build`, `idl`, `deploy`, `test`).
+Defaults: LEZ `v0.4.0-rc6`, spel-attrs at this spel's commit.
+
+### tx
 
 ```bash
-# With spel.toml
-spel <INSTRUCTION> [--<arg> <val>] [--<account> <id>]
-
-# Without spel.toml (`--` is REQUIRED when mixing global flags with instruction flags)
-spel -i <IDL> -p <NAME|HEX|BIN> -- <INSTRUCTION> [--<arg> <val>] [--<account> <id>]
+spel tx <HASH> [--wait] [--format json]   # block, applied/reverted (exit 0/2; 1 not found), fee charged, decoded call
 ```
 
-- Instruction names: `snake_case` → `kebab-case` (`create_proposal` → `create-proposal`)
-- PDA accounts: auto-computed, not passed as arguments
-- Account IDs: base58 or 64-char hex (with optional `0x` prefix)
-- Rest accounts: comma-separated list
+Not in a block yet: exit `1`, unless `--wait`. The root call is decoded with the spel.toml IDL
+of the program it calls, else `--idl`. A private transaction shows its public part only (public
+root call if any, public actors, signers) and counts of private actions, sealed messages,
+recovery bindings, crossings. JSON: `hash`, `block`, `status` (`applied`/`reverted`), `bedrock`,
+`kind` (`public`/`private`), `root` {`account`, `label`, `program`, `program_name`,
+`message_hex`, `message` {`name`, `fields`, `idl`}}, `actors` [{…, `authorized`}], `signers`
+[{…, `nonce`}], `fee`, `private` {`actions`, `sealed_messages`, `recovery_bindings`,
+`boundary_crossings`}.
+
+### deploy, upgrade, finalize, program-info, program-id, pda, idl
 
 ```bash
-# Execute instruction (with spel.toml)
-spel create --create-key 0a1b... --threshold 2 \
-  --members "aa...00,bb...00" --creator EjR7...
-
-# Same, without spel.toml
-spel -i idl.json -p prog.bin -- create --create-key 0a1b... --threshold 2 \
-  --members "aa...00,bb...00" --creator EjR7...
-
-# Dry run (text, default)
-spel --dry-run approve --proposal-id 5 --member cc...00
-
-# Dry run (JSON — pipe through jq in CI)
-spel --dry-run=json approve --proposal-id 5 --member cc...00 | jq .
-
-# Cross-program binary reference
-spel -i treasury-idl.json -p treasury.bin --bin-token token.bin -- \
-  transfer --amount 100 --from aa...00 --to bb...00
-
-# Per-instruction help
-spel <INSTRUCTION> --help
+ADDR=$(spel deploy target/guest/token.bin --fee-payer <funded-id> [--immutable] [--no-save])   # records ADDR in the entry with that binary
+spel --program token upgrade [BINARY] --fee-payer <funded-id> [--immutable]   # new code, same address; stdout: the address
+spel --program token finalize --fee-payer <funded-id>       # immutable, code unchanged
+spel program-id target/guest/token.bin --format hex        # ImageID, not the address
+spel program-info token [--verify [BIN]] [--format json]   # deployed ImageID, segments, mutable, upgradable here; verify exits 2 on mismatch
+spel --program <P> pda vault <64-hex-seed>                 # public PDA from raw seeds
+spel -p <P> pda account:seat --owner seat --register --label treasury       # private PDA, owner's keys
+spel -p <P> pda 0x<seed> --group g1 --register --label vault                # private PDA, a group's keys
+spel blind <BASE> <FACTOR> [--hex]                         # AccountId::blinded; factor may be le64:N
+spel transfer --from seat --to treasury --amount 1000      # native balance, public or private
+spel --program payroll transfer --from alice --to pda:account:boss --amount 1000   # a public PDA (first deposit needs pda:)
+spel --idl token.json idl                                  # print the IDL
+spel --idl token.json                                      # help with the IDL's messages
 ```
 
----
+`deploy`: BINARY defaults to the selected spel.toml program's `binary`; the address goes in the
+entry whose `binary` is that file (several: `--program` picks; none: nothing written). `upgrade`
+/ `finalize`: the program is `--program` or the spel.toml program's `address`; refused before
+paying when it's immutable, this wallet lacks the header's key, or (`upgrade`) the binary is the
+deployed code. `program-info`: after `--verify` comes its binary, unless the argument names a
+program (a spel.toml name or address, not a file), so `--verify token` works; JSON: `address`, `name`, `image_id`, `immutable`, `segments`,
+`bytecode_bytes`, `upgradable_by_this_wallet`, `verify` {`binary`, `image_id`, `matches`}.
+PDA seeds (`pda`, `pda:`): `account:<label|id>`, 64 hex (`0x` optional), or a string ≤ 32 bytes;
+one seed is the seed, several are SHA-256'd together. `transfer`: `--to` also takes
+`keys:FILE` (the credit waits for its owner); exit `2` reverted.
 
-### Multi-signature — export, sign, submit
+## Value formats
 
-```bash
-spel --export tx.json --co-signer <SIGNER_B> transfer --owner <SIGNER_A> --amount 10
-spel sign tx.json      # a second wallet adds its witness
-spel submit tx.json    # broadcast once complete
-```
+| type | value |
+| --- | --- |
+| integers (signed too) | decimal |
+| `bool` | `true`/`false` (`1`/`0`, `yes`/`no`); a bare flag is `true` |
+| `account_id` | base58/hex; label or `keys:FILE` in `send` |
+| `Option<T>` | value or `none` (`null`) |
+| `[u8; N]` | hex (2N chars) or a string ≤ N bytes |
+| `Vec<u8\|u32\|u64\|u128\|bool>` | `1,2,3` |
+| `Vec<[u8; 32]>`, `Vec<account_id>` | comma-separated ids (labels, `keys:FILE` in `send`) |
+| `Vec<string>` | repeat the flag (the only one that repeats; others given twice are an error) |
+| struct | JSON object: `'{"standard":"Simple","uri":"ipfs://x","creators":"me"}'` |
+| enum | `Variant` or `{"Variant": {…}}` |
 
-`--export` writes the partial transaction instead of submitting (cannot combine
-with `--dry-run`); `--co-signer` may repeat. `submit` refuses a blob with a
-missing witness, or one whose message was altered after signing.
-
-### program-id — Print ProgramId
-
-```bash
-spel program-id <BINARY> [--format text|hex|json]
-```
-
-Current name for `inspect <FILE>`; `inspect` still works and also decodes account
-data.
-
-### Private PDAs
-
-```bash
-spel pda <ACCOUNT_NAME> --npk <64-char-hex> --vpk <2368-char-hex>
-```
-
-Required for `#[account(private_pda, …)]`. Both keys come from
-`wallet account show-keys`.
-
-## Type Format Table
-
-| IDL Type | CLI Format | Example |
-|----------|-----------|---------|
-| `u8` | Decimal | `255` |
-| `u32` | Decimal | `1000000` |
-| `u64` | Decimal | `1000000000` |
-| `u128` | Decimal | `340282366920938463...` |
-| `bool` | `true`/`false`/`1`/`0`/`yes`/`no` | `true` |
-| `string` | Plain text | `"hello"` |
-| `[u8; N]` | Hex (`2*N` chars) or UTF-8 (≤N chars, zero-padded) | `0a1b2c...` or `my_str` |
-| `[u32; 8]` / `program_id` | 8 comma-separated u32 or 64-char hex | `abc123...def` |
-| `Vec<[u8; 32]>` | Comma-separated hex strings | `"aa...00,bb...00"` |
-| `Vec<u8>` | Comma-separated decimal bytes | `1,2,3,4,5` |
-| `Vec<u32>` | Comma-separated u32 values | `100,200,300` |
-| `Vec<String>` | Repeat the flag | `--tag a --tag b` |
-| `Option<T>` | `none`/`null` for None; otherwise inner type | `none` or `42` |
-| Account IDs | Base58 or 64-char hex (optional `0x`) | `EjR7...` or `0xaa...00` |
-
----
-
-## spel-client-gen
-
-Generate typed Rust client + C FFI + C header from IDL:
-
-```bash
-spel-client-gen --idl <IDL_FILE> --out-dir <DIR>
-```
-
-| Option | Required | Description |
-|--------|----------|-------------|
-| `--idl <path>` | Yes | IDL JSON file |
-| `--out-dir <dir>` | Yes | Output directory (created if needed) |
-
-Output files:
-
-```
-<out-dir>/
-├── <program>_client.rs    # typed async Rust client with PDA helpers
-├── <program>_ffi.rs       # extern "C" functions accepting JSON
-└── <program>.h            # C header
-```
-
-Build FFI as shared library:
-
-```toml
-# Cargo.toml
-[lib]
-name = "my_program_ffi"
-crate-type = ["cdylib"]
-```
-
-```rust
-// src/lib.rs
-include!("../generated/my_program_ffi.rs");
-```
-
-```bash
-cargo build --release --lib
-# → target/release/libmy_program_ffi.so
-```
-
-FFI JSON fields (every call):
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `wallet_path` | `string` | Path to NSSA wallet directory |
-| `sequencer_url` | `string` | Sequencer URL (e.g., `http://127.0.0.1:3040`) |
-| `program_id_hex` | `string` | 64-char hex program ID |
-
-Plus instruction-specific account and argument fields.
-
-Return format: `{ "success": true, "tx_hash": "..." }` or `{ "success": false, "error": "..." }`.
+`inspect` JSON: u64/u128 as strings, account ids base58, byte arrays hex, enums `{"Variant": …}`.

@@ -1,10 +1,10 @@
 //! Generic PDA (Program Derived Address) computation utilities.
 
 use base58::FromBase58;
-use nssa_core::account::AccountId;
-use nssa_core::encryption::ViewingPublicKey;
-use nssa_core::program::PdaSeed;
-use nssa_core::NullifierPublicKey;
+use lee_core::account::AccountId;
+use lee_core::encryption::ViewingPublicKey;
+use lee_core::program::PdaSeed;
+use lee_core::NullifierPublicKey;
 use sha2::{Digest, Sha256};
 
 /// Trait for converting a value into a 32-byte PDA seed.
@@ -60,7 +60,9 @@ pub fn seed_from_str(s: &str) -> [u8; 32] {
     let src = s.as_bytes();
     assert!(src.len() <= 32, "seed string '{s}' exceeds 32 bytes");
     let mut bytes = [0u8; 32];
-    bytes[..src.len()].copy_from_slice(src);
+    for (dst, &b) in bytes.iter_mut().zip(src) {
+        *dst = b;
+    }
     bytes
 }
 
@@ -77,38 +79,27 @@ pub fn seed_from_str(s: &str) -> [u8; 32] {
 pub fn compute_pda(account_id: &AccountId, seeds: &[&[u8; 32]]) -> AccountId {
     assert!(!seeds.is_empty(), "PDA requires at least one seed");
 
-    let combined = if seeds.len() == 1 {
-        *seeds[0]
-    } else {
-        let mut hasher = Sha256::new();
-        for seed in seeds {
-            hasher.update(seed);
-        }
-        hasher.finalize().into()
+    let combined = match seeds {
+        [only] => **only,
+        _ => {
+            let mut hasher = Sha256::new();
+            for seed in seeds {
+                hasher.update(seed);
+            }
+            hasher.finalize().into()
+        },
     };
 
     let pda_seed = PdaSeed::new(combined);
     AccountId::for_public_pda(account_id, &pda_seed)
 }
 
-/// The private-PDA `identifier` for single-purpose PDAs: `0`.
-///
-/// LEZ v0.2.x includes a `u128` identifier in private-PDA derivation so one
-/// `(program, seed, npk, vpk)` tuple can own several addresses. The framework's
-/// `#[account(private_pda, ...)]` validation uses this value.
-pub const DEFAULT_PRIVATE_PDA_IDENTIFIER: u128 = 0;
-
 /// Derive a **private** PDA `AccountId` from a program's account ID, one or more 32-byte seeds,
-/// a `NullifierPublicKey`, a `ViewingPublicKey`, and the `identifier`.
+/// a `NullifierPublicKey` and a `ViewingPublicKey`.
 ///
 /// The seed combining logic mirrors [`compute_pda`]; the difference is the final
-/// derivation calls `AccountId::for_private_pda`, which includes the `npk`, `vpk`
-/// and `identifier` in the hash so each controller group gets a unique address for
-/// the same seed, and one controller group can own several addresses per seed.
-/// Pass [`DEFAULT_PRIVATE_PDA_IDENTIFIER`] for the single-address case.
-///
-/// Since LEZ v0.2.1 the derivation formula is:
-/// `SHA256(prefix || account_id || seed || npk || vpk || identifier)`
+/// derivation calls `AccountId::for_private_pda`, which includes the `npk` and `vpk`
+/// in the hash so each controller group gets a unique address for the same seed.
 ///
 /// # Panics
 ///
@@ -118,22 +109,22 @@ pub fn compute_private_pda(
     seeds: &[&[u8; 32]],
     npk: &NullifierPublicKey,
     vpk: &ViewingPublicKey,
-    identifier: u128,
 ) -> AccountId {
     assert!(!seeds.is_empty(), "PDA requires at least one seed");
 
-    let combined = if seeds.len() == 1 {
-        *seeds[0]
-    } else {
-        let mut hasher = Sha256::new();
-        for seed in seeds {
-            hasher.update(seed);
-        }
-        hasher.finalize().into()
+    let combined = match seeds {
+        [only] => **only,
+        _ => {
+            let mut hasher = Sha256::new();
+            for seed in seeds {
+                hasher.update(seed);
+            }
+            hasher.finalize().into()
+        },
     };
 
     let pda_seed = PdaSeed::new(combined);
-    AccountId::for_private_pda(account_id, &pda_seed, npk, vpk, identifier)
+    AccountId::for_private_pda(account_id, &pda_seed, npk, vpk)
 }
 
 /// Compute a PDA from a program's account ID and multiple [`ToSeed`] values.
@@ -155,6 +146,9 @@ pub fn compute_pda_multi(account_id: &AccountId, seeds: &[&dyn ToSeed]) -> Accou
 ///
 /// Pads each seed to 32 bytes and then delegates to [`compute_pda`]. This is the variant
 /// used by generated FFI code where seeds arrive as `&[u8]` rather than `&[u8; 32]`.
+///
+/// # Errors
+/// If `seeds` is empty or a seed is longer than 32 bytes.
 pub fn compute_pda_raw(account_id: &AccountId, seeds: &[&[u8]]) -> Result<AccountId, String> {
     if seeds.is_empty() {
         return Err("PDA requires at least one seed".into());
@@ -166,7 +160,9 @@ pub fn compute_pda_raw(account_id: &AccountId, seeds: &[&[u8]]) -> Result<Accoun
             return Err(format!("PDA seed exceeds 32 bytes ({len})"));
         }
         let mut padded = [0u8; 32];
-        padded[..len].copy_from_slice(seed);
+        for (dst, &b) in padded.iter_mut().zip(seed.iter()) {
+            *dst = b;
+        }
         arrays.push(padded);
     }
     let refs: Vec<&[u8; 32]> = arrays.iter().collect();
@@ -181,7 +177,8 @@ pub fn compute_pda_raw(account_id: &AccountId, seeds: &[&[u8]]) -> Result<Accoun
 /// - `<hex>` — exactly 64 hex characters (tried before base58 to avoid ambiguity)
 /// - `<base58>` — base58-encoded 32-byte value (~44 chars)
 ///
-/// Returns an error if the string does not match any of the above or decodes to a length other than 32.
+/// # Errors
+/// If the string matches none of the above, or decodes to a length other than 32.
 pub fn parse_bytes32(input: &str) -> Result<[u8; 32], String> {
     let s = input
         .strip_prefix("Public/")
@@ -195,10 +192,10 @@ pub fn parse_bytes32(input: &str) -> Result<[u8; 32], String> {
     if hex_part.len() == 64 {
         let mut arr = [0u8; 32];
         let mut ok = true;
-        for (i, chunk) in hex_part.as_bytes().chunks(2).enumerate() {
+        for (slot, chunk) in arr.iter_mut().zip(hex_part.as_bytes().chunks(2)) {
             if let Ok(byte_str) = std::str::from_utf8(chunk) {
                 if let Ok(b) = u8::from_str_radix(byte_str, 16) {
-                    arr[i] = b;
+                    *slot = b;
                     continue;
                 }
             }
@@ -499,42 +496,14 @@ mod tests {
     }
 
     #[test]
-    fn test_default_private_pda_identifier_is_zero() {
-        assert_eq!(DEFAULT_PRIVATE_PDA_IDENTIFIER, 0);
-    }
-
-    #[test]
     fn test_compute_private_pda_matches_chain_derivation() {
         let program_id: AccountId = AccountId::new([7u8; 32]);
         let seed = seed_from_str("vault");
         let npk = NullifierPublicKey([0xABu8; 32]);
         let vpk = ViewingPublicKey::from_seed(&[1u8; 32], &[2u8; 32]);
-        let identifier: u128 = 0xDEAD_BEEF_0000_0000_0000_0000_0000_0001;
-
-        let derived = compute_private_pda(&program_id, &[&seed], &npk, &vpk, identifier);
-        let expected =
-            AccountId::for_private_pda(&program_id, &PdaSeed::new(seed), &npk, &vpk, identifier);
+        let derived = compute_private_pda(&program_id, &[&seed], &npk, &vpk);
+        let expected = AccountId::for_private_pda(&program_id, &PdaSeed::new(seed), &npk, &vpk);
         assert_eq!(derived, expected, "must match AccountId::for_private_pda");
-    }
-
-    #[test]
-    fn test_compute_private_pda_identifier_changes_address() {
-        let program_id: AccountId = AccountId::new([7u8; 32]);
-        let seed = seed_from_str("vault");
-        let npk = NullifierPublicKey([0xABu8; 32]);
-        let vpk = ViewingPublicKey::from_seed(&[1u8; 32], &[2u8; 32]);
-
-        let id0 = compute_private_pda(&program_id, &[&seed], &npk, &vpk, 0);
-        let id1 = compute_private_pda(&program_id, &[&seed], &npk, &vpk, 1);
-        let id_max = compute_private_pda(&program_id, &[&seed], &npk, &vpk, u128::MAX);
-        assert_ne!(
-            id0, id1,
-            "identifier 0 and 1 must derive different addresses"
-        );
-        assert_ne!(
-            id1, id_max,
-            "identifier 1 and u128::MAX must derive different addresses"
-        );
     }
 
     #[test]
@@ -545,13 +514,12 @@ mod tests {
         let npk = NullifierPublicKey([0xABu8; 32]);
         let vpk = ViewingPublicKey::from_seed(&[1u8; 32], &[2u8; 32]);
 
-        let derived = compute_private_pda(&program_id, &[&s1, &s2], &npk, &vpk, 42);
+        let derived = compute_private_pda(&program_id, &[&s1, &s2], &npk, &vpk);
         let mut hasher = Sha256::new();
         hasher.update(s1);
         hasher.update(s2);
         let combined: [u8; 32] = hasher.finalize().into();
-        let expected =
-            AccountId::for_private_pda(&program_id, &PdaSeed::new(combined), &npk, &vpk, 42);
+        let expected = AccountId::for_private_pda(&program_id, &PdaSeed::new(combined), &npk, &vpk);
         assert_eq!(derived, expected);
     }
 }

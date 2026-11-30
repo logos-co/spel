@@ -1,4 +1,5 @@
-//! risc0-compatible serialization for IDL instruction data.
+//! Borsh encoding of IDL-typed message values, as the program's derived `BorshDeserialize`
+//! reads them (`spel encode`, `spel send`).
 
 use crate::parse::ParsedValue;
 use spel_framework_core::idl::IdlType;
@@ -27,6 +28,7 @@ impl std::error::Error for SerializeError {}
 enum DynamicValue {
     Bool(bool),
     U8(u8),
+    U16(u16),
     U32(u32),
     U64(u64),
     U128(u128),
@@ -49,6 +51,7 @@ impl serde::Serialize for DynamicValue {
         match self {
             DynamicValue::Bool(v) => serializer.serialize_bool(*v),
             DynamicValue::U8(v) => serializer.serialize_u8(*v),
+            DynamicValue::U16(v) => serializer.serialize_u16(*v),
             DynamicValue::U32(v) => serializer.serialize_u32(*v),
             DynamicValue::U64(v) => serializer.serialize_u64(*v),
             DynamicValue::U128(v) => serializer.serialize_u128(*v),
@@ -118,11 +121,19 @@ fn to_dynamic_value(ty: &IdlType, val: &ParsedValue) -> Result<DynamicValue, Ser
         },
         (IdlType::Vec { vec }, ParsedValue::Raw(s)) if matches!(vec.as_ref(), IdlType::Primitive(p) if p == "u32") =>
         {
-            // Fallback: parse CSV of u32 values (e.g. "0,200,0,0,0")
-            let vals: Vec<u32> = s
+            // Fallback: parse CSV of u32 values (e.g. "0,200,0,0,0"). Every element must parse:
+            // skipping a bad one would encode a shorter list than was given.
+            let vals = s
                 .split(',')
-                .filter_map(|x| x.trim().parse::<u32>().ok())
-                .collect();
+                .map(|x| {
+                    x.trim()
+                        .parse::<u32>()
+                        .map_err(|e| SerializeError::TypeMismatch {
+                            expected: "a comma-separated list of u32".into(),
+                            got: format!("'{}' in '{s}': {e}", x.trim()),
+                        })
+                })
+                .collect::<Result<Vec<u32>, _>>()?;
             Ok(DynamicValue::Seq(
                 vals.iter().map(|v| DynamicValue::U32(*v)).collect(),
             ))
@@ -142,6 +153,12 @@ fn to_dynamic_value(ty: &IdlType, val: &ParsedValue) -> Result<DynamicValue, Ser
             // Non-None, non-Some value with Option type -> wrap as Some
             Ok(DynamicValue::Some(Box::new(to_dynamic_value(option, val)?)))
         },
+        (IdlType::Defined { .. }, ParsedValue::Struct(fields)) => Ok(DynamicValue::Tuple(
+            fields
+                .iter()
+                .map(|(_, fty, fval)| to_dynamic_value(fty, fval))
+                .collect::<Result<_, _>>()?,
+        )),
         (IdlType::Defined { .. }, ParsedValue::EnumVariant { index, fields, .. }) => {
             if fields.is_empty() {
                 Ok(DynamicValue::UnitVariant(*index))
@@ -164,6 +181,7 @@ fn primitive_to_dynamic(prim: &str, val: &ParsedValue) -> Result<DynamicValue, S
     match (prim, val) {
         ("bool", ParsedValue::Bool(v)) => Ok(DynamicValue::Bool(*v)),
         ("u8", ParsedValue::U8(v)) => Ok(DynamicValue::U8(*v)),
+        ("u16", ParsedValue::U16(v)) => Ok(DynamicValue::U16(*v)),
         ("u32", ParsedValue::U32(v)) => Ok(DynamicValue::U32(*v)),
         ("u64", ParsedValue::U64(v)) => Ok(DynamicValue::U64(*v)),
         ("u128", ParsedValue::U128(v)) => Ok(DynamicValue::U128(*v)),
@@ -200,7 +218,7 @@ fn primitive_to_dynamic(prim: &str, val: &ParsedValue) -> Result<DynamicValue, S
 impl DynamicValue {
     /// Append this value's Borsh encoding to `out`.
     ///
-    /// Borsh is the instruction wire format since LEZ v0.2.5. It is a
+    /// Borsh is the message wire format (since LEZ v0.2.5). It is a
     /// length-prefixed little-endian format with no field names and no padding:
     ///
     /// - integers little-endian, `bool` as one byte
@@ -212,6 +230,7 @@ impl DynamicValue {
         match self {
             DynamicValue::Bool(v) => out.push(u8::from(*v)),
             DynamicValue::U8(v) => out.push(*v),
+            DynamicValue::U16(v) => out.extend_from_slice(&v.to_le_bytes()),
             DynamicValue::U32(v) => out.extend_from_slice(&v.to_le_bytes()),
             DynamicValue::U64(v) => out.extend_from_slice(&v.to_le_bytes()),
             DynamicValue::U128(v) => out.extend_from_slice(&v.to_le_bytes()),
@@ -221,8 +240,9 @@ impl DynamicValue {
             DynamicValue::I64(v) => out.extend_from_slice(&v.to_le_bytes()),
             DynamicValue::I128(v) => out.extend_from_slice(&v.to_le_bytes()),
             DynamicValue::Str(s) => {
-                let len = u32::try_from(s.len())
-                    .map_err(|_| SerializeError::Borsh("string exceeds u32 length".into()))?;
+                let Ok(len) = u32::try_from(s.len()) else {
+                    return Err(SerializeError::Borsh("string exceeds u32 length".into()));
+                };
                 out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
             },
@@ -233,8 +253,9 @@ impl DynamicValue {
                 }
             },
             DynamicValue::Seq(elems) => {
-                let len = u32::try_from(elems.len())
-                    .map_err(|_| SerializeError::Borsh("sequence exceeds u32 length".into()))?;
+                let Ok(len) = u32::try_from(elems.len()) else {
+                    return Err(SerializeError::Borsh("sequence exceeds u32 length".into()));
+                };
                 out.extend_from_slice(&len.to_le_bytes());
                 for elem in elems {
                     elem.write_borsh(out)?;
@@ -260,21 +281,25 @@ impl DynamicValue {
 /// Borsh encodes an enum variant as a single tag byte, so an index past 255 has
 /// no representation.
 fn variant_tag(index: u32) -> Result<u8, SerializeError> {
-    u8::try_from(index).map_err(|_| {
-        SerializeError::Borsh(format!(
+    let Ok(tag) = u8::try_from(index) else {
+        return Err(SerializeError::Borsh(format!(
             "variant index {index} exceeds the 255 Borsh encodes in one tag byte"
-        ))
-    })
+        )));
+    };
+    Ok(tag)
 }
 
-/// Serialize an instruction to the Borsh wire format LEZ reads (`Vec<u8>`).
+/// Serialize a message to the Borsh wire format LEZ delivers to the program (`Vec<u8>`).
 ///
 /// Produces the variant tag byte, then each field in order — matching the
-/// `#[derive(BorshSerialize)]` layout of the `Instruction` enum the guest
-/// deserializes with `read_lee_call`.
+/// `#[derive(BorshSerialize)]` layout of the program's `Message` enum, which the
+/// guest's `actor_entrypoint!` decodes.
 ///
-/// Because the tag leads, instruction variants are append-only: inserting one
+/// Because the tag leads, message variants are append-only: inserting one
 /// shifts the encoding of every variant after it.
+///
+/// # Errors
+/// A value that doesn't match its type, or a variant index past 255.
 pub fn serialize_to_borsh(
     variant_index: u32,
     parsed_args: &[(&IdlType, &ParsedValue)],
@@ -441,6 +466,28 @@ mod tests {
         let bytes = serialize_to_borsh(0, &[(ty, &parsed)]).expect("encodes");
         assert_eq!(bytes[0], 0, "variant tag leads the encoding");
         bytes[1..].to_vec()
+    }
+
+    #[test]
+    fn a_u16_is_two_little_endian_bytes() {
+        assert_eq!(encode_one(&prim("u16"), "513"), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_vec_of_i16_is_length_prefixed_little_endian() {
+        let ty = IdlType::Vec {
+            vec: Box::new(prim("i16")),
+        };
+        assert_eq!(encode_one(&ty, "-1,2"), vec![2, 0, 0, 0, 0xff, 0xff, 2, 0]);
+    }
+
+    #[test]
+    fn a_raw_vec_of_u32_refuses_a_bad_element() {
+        let ty = IdlType::Vec {
+            vec: Box::new(prim("u32")),
+        };
+        // Skipping `x` would encode two elements where three were given.
+        assert!(to_dynamic_value(&ty, &ParsedValue::Raw("1,x,3".into())).is_err());
     }
 
     #[test]

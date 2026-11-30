@@ -1,7 +1,7 @@
 //! Binary inspection — extract ProgramId from program binaries.
 
 use crate::hex::hex_encode;
-use nssa::program::Program;
+use lee::program::Program;
 use std::fs;
 
 /// Magic bytes of a raw RISC-V ELF as produced by
@@ -62,11 +62,15 @@ pub fn inspect_binaries(paths: &[String], format: Option<&str>) {
         print!("[");
     }
     let mut first = true;
+    // A file that can't be read or isn't a program binary is reported and skipped; the others
+    // are still printed, but the exit code says something failed.
+    let mut failed = false;
     for path in paths {
         let bytes = match fs::read(path) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("❌ {}: {}", path, e);
+                failed = true;
                 continue;
             },
         };
@@ -112,11 +116,15 @@ pub fn inspect_binaries(paths: &[String], format: Option<&str>) {
                 if let Some(hint) = looks_like_raw_elf {
                     eprintln!("   Hint: {}", hint);
                 }
+                failed = true;
             },
         }
     }
     if fmt == "json" && paths.len() > 1 {
         println!("\n]");
+    }
+    if failed {
+        std::process::exit(1);
     }
 }
 

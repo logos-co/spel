@@ -1,3 +1,158 @@
+## Unreleased (private calls, on LEZ v0.4.0-rc6)
+
+### 💥 Breaking Changes
+
+- **LEZ v0.4.0-rc6 and its actor model.** A program handles one message for one actor and is
+  written against `lee_core` directly. The guest framework (`spel-framework`,
+  `spel-framework-macros`, `#[lez_program]`) and instruction transactions are retired;
+  `spel-client-gen` is parked outside the workspace. Authority is per actor: a program checks
+  `input.is_authorized()`, which the scaffold and the payroll fixture use. A public account's
+  key rotates with every nonce.
+- **r0vm 3.1.** LEZ v0.4.0-rc6 links risc0-zkvm 3.1, so proving a private call (`send`,
+  `transfer`), and the LEZ sequencer, need the r0vm 3.1 server (`rzup install`); an older one is
+  refused.
+- **IDL version 2**, generated from a program's core crate: `messages` (the variant index is the
+  Borsh tag), `state_types`, `events` and `types`, no accounts. `spel generate-idl [<CRATE_DIR>]`
+  takes `--message`, `--state` (repeatable), `--events` and `--namespace`, else the program's
+  `core` and `[idl-gen]` in `spel.toml`, else the crate's `#[message]` / `#[state]` / `#[event]`
+  markers (the new `spel-attrs` crate). Version 1 IDLs, and early v2 ones with a `state` field,
+  are refused with a hint to regenerate.
+- **`spel send --root ACCOUNT[@PROGRAM]`** replaces instruction calls: explicit `--signer`s, an
+  access list from the root, `--actor`s and account fields (`--no-auto-actors`), a guardrail
+  printed before sending, and what changed printed after. Exit `0` changed, `2` nothing changed
+  (refused in simulation and not sent, reverted, or a no-op), `1` error. **`spel inspect
+  ACCOUNT[@PROGRAM]`** reads and decodes an actor's state, or lists an account's states.
+  **`spel encode`** prints a message's Borsh bytes.
+
+### ✨ Features
+
+- **`--signer ACCOUNT@PROGRAM`** authorizes one actor of an account; `--signer ACCOUNT` still
+  authorizes all its declared actors. On LEZ v0.4.0 a signature authorizes only the actors it
+  marks, so an actor reached in simulation joins unauthorized, on a signer's account too
+  (it used to stop the send with exit `2`), a fee payer signs for the fee alone (`send` used to
+  refuse a payer with an unsigned actor in the call), and the commands `send` prints declare
+  each authorized actor as `--signer ACCOUNT@PROGRAM`.
+- **A public `--fee-payer` for a private call** declares the fee outside the proof. Its
+  signature is the one that authorizes its actor in the call, so it must be a `--signer` there;
+  `send` refuses it otherwise. That authority isn't scoped to the fee: the call's programs can
+  act for the actor (for `PAYER@native`, spend the payer's balance).
+- **The fee a transaction was charged**, from its block's receipt: `send`, `submit` and
+  `transfer` print it once the transaction lands (`Fee charged: …`), and `spel tx` shows it
+  (`charged`: base fee, tip, execution and storage gas, refund).
+
+- **`spel upgrade`** uploads new code for a deployed program and keeps its address and state
+  (LEZ's `UpdateHeader`); `--immutable` locks it. **`spel finalize`** makes a program immutable
+  without changing its code. Both check, before anything is paid, that the program is mutable
+  and that this wallet holds its header's key, and `upgrade` refuses the code already deployed.
+- **`spel tx HASH`** looks a transaction up: its block, whether it applied or reverted (exit
+  `0`/`2`), and its call decoded through the called program's IDL, with actors, signers and fee;
+  for a privacy-preserving one, what its proof makes public. `--wait` waits for inclusion;
+  `--format json` for scripts.
+- **`spel deploy` records the address in `spel.toml`**, in the entry whose `binary` it deployed
+  (`--program` picks one when several share it), keeping comments and layout; `--no-save` skips
+  it. `make deploy` in a scaffold now just runs `spel deploy`: its `sed` rewrote the first
+  `address` line of the file, the wrong entry in a multi-program `spel.toml`.
+- **`spel program-info`** shows what is deployed at a program's address: ImageID, segments,
+  whether it is immutable and whether this wallet can upgrade it. `--verify` compares a local
+  build's ImageID and exits `2` on a mismatch; `--format json` for scripts.
+- **Private calls.** `spel send` sends a privacy-preserving transaction when an actor's account
+  is private (`Private/<id>`, a private label, or an id the wallet witnesses privately), or when
+  it has a `--seal DEST` / `--recover DEST` credit. The programs it runs, the root's and every
+  one the simulation reaches, are loaded from the chain, or from a local binary (the new
+  repeatable global `--binary`, or any `spel.toml` `binary`) whose ImageID matches the deployed
+  code. Only `--signer` authorizes, as in public
+  calls: a private signer with the wallet's authorization key (a private PDA can't be one).
+  Actors the call reaches by sync messages are inferred from the wallet's
+  simulation and added without authority; one on a signer's account stops
+  the send with the command that declares it. A revert after inclusion
+  exits `2`, and private states are reported before and after from the wallet's decrypted copy.
+- **`--seal` / `--recover`:** a credit to a private recipient (a wallet account, or `keys:FILE`
+  from `wallet account show-keys`), sealed from private execution or with a recovery binding
+  from public execution. A public recipient is refused: it's declared with `--actor
+  ACCOUNT@PROGRAM`, so the credit reaches the right actor.
+- **`spel transfer --to pda:SEED`** funds a public PDA of `--program`. A fresh public account
+  is credited only with evidence that someone controls it; `pda:` names the PDA by program and
+  seed, which is that evidence. By its bare id, a PDA's first deposit was refused ("declared
+  public but not admitted").
+- **A public `spel pda` takes the private PDA's seed formats** (`account:<ACCOUNT>`, `0x` hex):
+  it read `account:boss` as the string "account:boss", so it disagreed with the private PDA and
+  with `transfer --to pda:` on the same seed.
+- **A `--recover` to a recipient already bound on chain** adds nothing private: the wallet
+  reuses the binding. `send` looks the bindings up before planning, so a call with nothing else
+  private is planned, shown (guardrail and dry run, `recover_bound`) and paid as the public
+  transaction the wallet sends: a public `--fee-payer` pays, a private one is refused. It used to
+  plan a private call, ignore the private payer, and charge the first signer.
+- **`--fee-payer`** is checked before sending: the wallet must hold its key, and a public call's
+  payer must be public. A private call with no
+  payer the wallet can find fails with a hint to pass `--signer` or `--fee-payer`.
+- **`keys:FILE` in account fields:** `send … -- pay --employee keys:emp1.keys` fills in the id
+  derived from the keys (also in `Vec<account_id>` elements). The credit still needs `--seal`.
+- **A missing seal** is named: when private execution sends an async message nothing seals,
+  `send` prints the destination and the command with the `--seal` added.
+- **`native`** names the native token program: `ACCOUNT@native` is an account's balance, which
+  `inspect` prints as `{"balance": …}`.
+- **`spel inspect`** reads private accounts, syncing the wallet first.
+- **`spel pda … --owner ACCOUNT | --group GROUP [--register [--label L] [--rescan]]`** derives a
+  private PDA under an owned account's keys or a wallet group's secret, and records it in the
+  wallet so calls can witness it. Seeds may be `account:<ACCOUNT>`, 64 hex digits (with or
+  without `0x`), or a string of up to 32 bytes. A
+  group's PDA derives from the program's ImageID, read from its deployed header.
+- **`spel blind BASE FACTOR [--hex]`:** `AccountId::blinded`, for derived seeds and pseudonyms.
+- **`spel transfer --from A --to B --amount N`:** native balance between any accounts the wallet
+  can act for, including group-shared private PDAs, or to `keys:FILE`.
+
+- **Signing in several wallets** is back, for v0.4 public transactions. Each signature covers
+  every signer's next key (LEZ rotates a public account's key with every nonce), so it takes two
+  rounds. `send --co-signer ACCOUNT --export FILE` writes the transaction with its fee measured
+  (simulated with every signer authorized) and this wallet's signers' next keys, signed if it
+  holds every signer; `spel sign FILE [--yes]` checks the signatures against the signers' keys on
+  chain, shows what the message does (decoded with the root program's IDL), and adds this
+  wallet's next keys, then its signatures once every next key is in; it refuses a stale file. `spel
+  submit FILE` sends it once every signer signed. The file format is version 3 (JSON over the
+  Borsh `public_transaction::Message`, with a next key and signature per signer).
+- **`spel init <PROJECT>`** is back, for actor programs: it scaffolds a counter with a core
+  crate, a handler crate with host tests, a risc0 guest (`lee_core::actor_entrypoint!`), a
+  `spel.toml` and a Makefile (`build`, `idl`, `deploy`, `test`). It pins LEZ `v0.4.0-rc6`
+  (`--lez-tag`/`--lez-rev`) and spel-attrs at the commit spel was built from
+  (`--spel-tag`/`--spel-rev`/`--spel-path`, `--spel-git`). The guest uses risc0-zkvm 3.1 (every
+  3.0 release is yanked) and resolves dependencies for its rustc 1.88.
+- **`generate-idl` reads markers behind a feature:** `#[cfg_attr(feature = "idl",
+  spel_attrs::message)]` counts, so `spel-attrs` can be an optional dependency.
+
+### 🐛 Fixes
+
+- `generate-idl` describes `PdaSeed` (as `[u8; 32]`) instead of failing on it.
+- `Vec<account_id>` message fields take comma-separated ids instead of failing to encode.
+- `u16` message fields, and `Vec`s of `u16` or signed integers, couldn't be encoded (a "type
+  mismatch"); they now are. A bad element in a `Vec<u8>` or `Vec<u32>` value is an error naming
+  it: in a `Vec<u32>` it used to be skipped, encoding a shorter list than was given.
+- `spel deploy` reads the program header back before reporting success. It waited only for its
+  transactions' inclusion, so a header transaction that landed reverted still printed the
+  address and wrote it to spel.toml, an address with no program behind it.
+- `spel program-id` exits `1` when a file can't be read or isn't a program binary (it exited
+  `0`). `spel program-info --verify NAME` verifies NAME instead of reading it as the binary.
+  A `[program]` spel.toml table is named by its IDL's `name` (it had no name, so `tx` showed a
+  raw id and the `--idl` check skipped it). `spel deploy` also drops a `# address = …`
+  placeholder on its table's last line. Decoding an enum with no variants is an error, not a
+  panic.
+- Without `--`, a message field named like a global option (`--data`, `--program`, `--idl`, …)
+  after the message name was taken as that option: the field went missing, or, for `--program`,
+  the call silently changed program. `send` and `encode` now stop and ask for the `--`.
+- A public `send` whose transaction reverted in its block (it passed simulation, but the state
+  it ran on changed) reported the fee payer's balance as a change, or a no-op, with exit `0`; it
+  now says it reverted and exits `2`.
+- A transaction that landed is reported even when the wallet's private sync after it fails:
+  `send`, `transfer` and `submit` exited `1` without printing the hash. They now print it, and
+  `send` and `transfer` warn to run `wallet account sync-private`; `submit` no longer syncs.
+- A message field given twice, other than a `Vec<string>`, kept only the last value: a list
+  flag repeated (`--members A --members B`) sent a one-element list. It is now an error, and
+  for a list it points to the comma-separated form. A hex value with a non-ASCII character is
+  an error instead of a panic. `spel sign` finds the IDL of a program in a `[program]` table,
+  not only in `[programs.*]`. `make idl` in a scaffolded project writes to a temporary file
+  first, so a failed generation no longer leaves an empty IDL behind.
+- `spel deploy` counts program_loader segments over a packaged binary's user ELF, as the loader
+  does, instead of the whole `.bin`, which could ask for one segment too many and fail.
+
 ## v0.7.0 (2026-09-16)
 
 ### 💥 Breaking Changes

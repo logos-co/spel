@@ -1,248 +1,214 @@
 # Gotchas and Common Mistakes
 
-Hard-won lessons from building SPEL programs. Read this before writing or debugging.
+Lessons from using SPEL against LEZ's actor model. Read before scripting or debugging.
 
 ---
 
-## Account Handling
+## Outcomes
 
-### Return ALL accounts in the `execute(vec![…])` list
+### Check the exit code
 
-Every account passed to a handler must appear in the vector you return via `SpelOutput::execute(…)` — even if you didn't mutate it. Dropping an account from the list is a runtime error.
+The wallet simulates every send. A transaction that would be refused, by the program or by
+LEZ's rules, isn't sent (it would still pay its fee): `spel send` prints `Refused in
+simulation, so not sent: <reason>` and exits `2`. A transaction that is sent and included also
+exits `2` when it reverted (state changed between simulation and inclusion: the fee is charged,
+nothing else applies) or changed no declared actor (a legitimate no-op, a second
+`initialize-holding`). Scripts must check the exit code; "included in block N" alone means
+nothing. A private call whose wallet sync fails after inclusion exits `0` without showing what
+changed: run `wallet account sync-private`, then `spel inspect`.
 
-```rust
-// WRONG — forgot to include owner
-Ok(SpelOutput::execute(vec![state], vec![]))
+### Look a transaction up with `spel tx`
 
-// RIGHT — every handler parameter (except `Vec<AccountWithMetadata>` rest lists,
-// which you extend into the vec) must appear once.
-Ok(SpelOutput::execute(vec![state, owner], vec![]))
-```
+`spel tx <HASH>` says applied (`0`) or reverted (`2`), what fee it was charged (`charged`, from
+the block's receipt; a reverted one pays too), and decodes the root call. Right after
+submitting it may not be in a block yet: that's exit `1` unless `--wait`.
 
-### Let the macro derive claims — don't write `AccountPostState` by hand
+### Why was it refused?
 
-`SpelOutput::execute(vec![a, b, c], vec![])` passes each `AccountWithMetadata` ident through. The `#[lez_program]` macro reads each parameter's `#[account(init/mut/…)]` constraints and emits the correct `AutoClaim` automatically:
+The reason after `Refused in simulation` says. The usual causes:
 
-- `#[account(init, …)]` → `AutoClaim::Claimed(Claim::Authorized)` for non-PDA, `Claim::Pda(seed)` for PDAs (one `PdaSeed`, never a `Vec`).
-- `#[account(signer)]` → `AutoClaim::ClaimedIfDefault(Claim::Authorized)` (see
-  [Rule 7](#rule-7-a-returned-account-must-not-be-default-owned-once-it-has-state)).
-- `#[account(mut, …)]` without `init` or `signer` → `AutoClaim::None`.
-- Read-only accounts → `AutoClaim::None`.
+1. an actor the conversation reaches isn't declared (`… neither a declared public actor nor
+   private`; see below);
+2. a needed signature is missing (`--signer`);
+3. the program's own checks (`Guest panicked: insufficient balance`, wrong authority, wrong
+   state);
+4. a message to a fresh account that neither signs nor is otherwise admitted.
 
-The legacy `SpelOutput::states_only(…)` / `SpelOutput::with_chained_calls(…)` constructors plus hand-built `AccountPostState::new_claimed(acc, Claim::Authorized)` / `AccountPostState::new(acc)` still compile but carry a `#[deprecated]` note. Use them only when you need a shape `execute` can't produce (which is rare).
+`--dry-run` shows exactly what was declared and who signs.
 
-### Account ownership rules
+## Access lists
 
-Only the program that owns an account can **decrease** its balance or modify its
-data. This is enforced by LEZ, not by SPEL. Any program can increase a balance.
-Violating it is a runtime rejection — `UnauthorizedBalanceDecrease` or
-`UnauthorizedDataModification` — and the transaction is dropped at block
-creation, so the CLI just reports "not confirmed".
+### Actors reached through state need `--actor`
 
-**To act on an account you do not own, delegate.** Return the account unchanged,
-mark it `is_authorized = true`, and emit a `ChainedCall` to the owning program.
-The callee executes as the executing program, so its ownership applies. Do not
-work around a rejection by editing the account directly.
+`send` declares the root, each `--actor`, an actor on the root's program for each
+`account_id` / `Option<account_id>` message field, and each signer. It can't see accounts a
+program finds in state. Token `burn` reaches the holding's definition: without
+`--actor <definition>` it is refused and burns nothing.
 
-### Rule 7: a returned account must not be default-owned once it has state
+### Actors on another program need `@PROGRAM`
 
-LEZ rejects any output returning a **non-default** account still owned by
-`DEFAULT_PROGRAM_ID` (`NonDefaultAccountWithDefaultOwner`). This is why
-`#[account(signer)]` emits `AutoClaim::ClaimedIfDefault` — the first program a
-user transacts with claims their account while it is still default, and every
-later transaction is then fine.
+Field defaults are always on the root's program. An AMM message that reaches a token holding
+needs `--actor <holding>@token`.
 
-**Initialise a wallet account before signing with it.** That claim has a
-consequence: in LEZ only the owning program may decrease an account's balance
-(rule 5), and ownership never changes once set (rule 4). Native transfers run
-through the `authenticated_transfer` program, so the sender must be owned by it.
-`wallet account new public` does *not* initialise an account, so if a brand-new
-account signs for a SPEL program first, that program owns it for good — it can
-still **receive** tokens but can never **send** them
-(`UnauthorizedBalanceDecrease`). Run
+### Ids inside structs or vectors add no actors
 
-```bash
-wallet auth-transfer init --account-id <id>
-```
+Only top-level account fields do. Declare the rest with `--actor`.
 
-before using an account as a signer, and the claim becomes a no-op. (Sending
-*to* an uninitialised account fails the same way, with
-`ClaimedUnauthorizedAccount` — recipients need `init` too.) Verified on LEZ
-v0.2.4; LEZ's own `hello_world_with_authorization` claims signers identically.
+### Over-declaring is harmless
 
-Two related rejections, both raised at execution rather than compile time:
+An actor nothing reaches is accepted. When in doubt, declare it.
 
-- `ClaimedNonDefaultAccount` — you claimed an already-initialised account. A
-  `mut` instruction on an account the program owns must emit `AutoClaim::None`.
-- `AccountAlreadyInitialized` — `#[account(init, …)]` on an instruction that runs
-  more than once. Only the creating instruction carries `init`.
+## Signers
 
-### When a transaction is "not confirmed", read the sequencer log
+### A signature authorizes actors, not an account
 
-The CLI can only report that a transaction never landed. The reason lives in the
-sequencer's log as a `failed execution check` line naming the exact rule. Without
-it you are guessing.
+`--signer ACCOUNT` authorizes that account's actors in the access list, under every program;
+`--signer ACCOUNT@PROGRAM` only that one. Any other actor of the account, including one reached
+in simulation or a fee payer's, takes part unauthorized. The guardrail `send` prints lists what
+each signature authorizes; read it when an account has actors under several programs.
 
-### init implies mut
+### Signers are never inferred
 
-Do not write `#[account(init, mut)]` — `init` already implies `mut`. Just use `#[account(init)]`.
+A missing signer fails in the program (refused in simulation, exit `2`); an extra one lends
+authority. `send` refuses a `--signer` whose key the wallet lacks before sending.
 
-## PDA Derivation
+### The fee payer can be anyone in the wallet
 
-### PDA accounts are never passed as CLI arguments
+`--fee-payer` may be outside the access list, but the wallet must hold its key. Its signature
+covers the fee alone: a payer's actor in the call (a field's, say) stays unauthorized unless it's a
+`--signer` too. A private call's payer is an owned private account, paying in the proof, or a
+public account that is a `--signer` of one of the call's actors: on a private call its fee
+signature is that actor's, and the authority isn't scoped to the fee (with `--signer PAYER@native`,
+the call's programs can spend the payer's balance). Without a private `--signer` or `--fee-payer`,
+the wallet picks one of its own. Accounts created by `spel deploy` (headers, segments) are in the
+wallet but hold nothing. `deploy`, `upgrade` and `finalize` read `--fee-payer` as an account id: a
+wallet label is refused there (`send` takes labels).
 
-The CLI auto-computes PDA addresses from seeds + program ID. If you see an "unknown argument" error for a PDA account, something is wrong with the IDL or seed definition.
+### A public account's key rotates with every nonce
 
-### Seeds are zero-padded to 32 bytes
+On LEZ v0.4 each signature commits to the account's next key, which signs its next transaction.
+The account's id comes from its initial key, so it never changes, and every key derives from the
+account's secret: back an account up, or move it to another wallet, with `wallet account import
+public --secret <HEX>`. The rotation is why a transaction signed in several wallets takes two
+rounds of `spel sign` (every next key first, then the signatures), and why an exported file goes
+stale once a signer sends anything else.
 
-String seeds (`literal("x")`) are UTF-8 encoded and zero-padded to exactly 32 bytes. Strings longer than 32 bytes will be truncated. Keep seed strings short.
+## Programs and IDLs
 
-### Multi-seed derivation uses SHA-256
+### A program is its address, not its ImageID
 
-When using multiple seeds (`pda = [literal("a"), account("b")]`), they are combined via `SHA-256(seed1_32 || seed2_32 || ...)` into a single 32-byte seed. This is not simple concatenation.
+`spel deploy` prints the header account; that is the program id for `--program`, `@PROGRAM`,
+spel.toml and PDA derivation. `spel program-id` prints the ImageID, which only identifies the
+code. Every deploy gets a new address, which `spel deploy` records in the spel.toml entry whose
+`binary` it deployed, replacing the old `address` (none matching: nothing written; several:
+`--program` picks, else nothing written; `--no-save`: left alone). Don't mix ids across
+deployments. `spel upgrade` keeps the address, so spel.toml stays as it is.
+To change a deployed program's code and keep its address and state, `spel upgrade` it; the
+header's key signs, so only the wallet that deployed it can, and not once it's immutable
+(`deploy --immutable`, `upgrade --immutable`, `finalize`). `spel program-info` says which.
 
-### Program ID is [u32; 8], not [u8; 32]
+### An upgrade changes the ImageID
 
-The Program ID is the RISC Zero ImageID — an array of 8 u32 values. When converting from hex, use `from_le_bytes` for each u32 chunk (little-endian byte order). The 64-char hex ImageID from `spel inspect` is the little-endian byte representation.
+The address stays, but the ImageID is the new code's. A group private PDA derived afresh after
+an upgrade gets another address (registered ones keep working). Rebuild local binaries: a
+`--binary` or spel.toml `binary` that isn't the deployed code is skipped (with a warning), and
+the program is loaded from the chain. `spel program-info NAME --verify` checks a build. The
+argument after `--verify` is its binary unless it names a program (a spel.toml name or an
+address that isn't a file): `--verify NAME` works too.
 
-### bytemuck for raw PDA mode
+### Use the IDL of the program you address
 
-When computing PDAs outside the framework (raw mode), use `bytemuck` for safe casting between `[u32; 8]` and byte slices. Do not manually reinterpret memory.
+Different programs' state layouts can decode into each other (an NFT master "decodes" as a
+token holding). `send` and `inspect` refuse an IDL whose `name` differs from the program's
+spel.toml name; with a raw program id SPEL can't check, so pass the right `--idl`.
+`inspect ACCOUNT@name` loads that program's IDL from spel.toml unless `--idl` is given.
 
-## IDL Generation
+### The IDL's `name` is the spel.toml name
 
-### Never edit IDL JSON by hand
+`generate-idl` names the IDL after the core crate's package name minus `_core` (`token_core` →
+`token`; `token-core` stays `token-core`), or `--namespace`. It must equal the
+`[programs.<name>]` it's used with: `send` and `inspect` refuse a mismatch, and `--root` without
+a program finds it by that name.
 
-The IDL is generated by the `generate_idl!` macro. Any manual edits will be overwritten on the next `make idl`. If the IDL is wrong, fix the program source and regenerate.
+### `send` takes its IDL from `--idl` or `--program`
 
-### generate_idl! path resolution, and why `examples/` must stay in the workspace
+`--root alice@token` sets the root's program but loads no IDL. With several spel.toml programs,
+pass `--program token` (or `--idl`); otherwise `send` stops with "need an IDL".
 
-The path in `generate_idl!("../methods/guest/src/bin/my_program.rs")` is tried
-**as-is first**, relative to rustc's working directory (the *workspace root*),
-and only then against `CARGO_MANIFEST_DIR` — the crate containing the macro
-invocation, typically `examples/`.
+### Never edit an IDL by hand
 
-The scaffold keeps `examples/` inside the parent workspace, so the as-is attempt
-misses, the manifest-relative attempt wins, and the absolute path it produces is
-what the macro embeds in its cargo-tracking `include_str!`.
+Regenerate it with `spel generate-idl`. Message tags are variant positions, so message enums are
+append-only: inserting a variant changes every later tag, and deployed programs keep decoding
+the old ones.
 
-Give `examples/` its own `[workspace]` and that inverts: the as-is attempt now
-resolves, so the macro keeps the *relative* path — and `include_str!` resolves
-relative to the **source file**, not the manifest:
+### Version 1 IDLs are refused
 
-```text
-error: couldn't read `src/bin/../methods/guest/src/bin/my_program.rs`:
-       No such file or directory (os error 2)
-```
+IDLs from the retired `#[lez_program]` framework (with `instructions`) are not readable;
+regenerate from the core crate.
 
-The IDL itself generated fine; only the change-tracking line fails. If you hit
-this, either drop the `[workspace]` from `examples/` or pass an absolute path.
+### Generation fails loudly on purpose
 
-### generate_idl! must find exactly one #[lez_program] module
+A `--message`, `--state` or `--events` name that doesn't exist, or a referenced type outside
+the crate and its path dependencies, fails the run. Fix the name rather than dropping the flag.
 
-The source file passed to `generate_idl!` must contain exactly one `#[lez_program]` module. Multiple modules or zero modules will cause a compile error.
+## Private calls
 
-## Macro and Code Generation
+### A private PDA must be registered before it's used
 
-### Account parameters must come before instruction arguments
+The wallet can't find a private PDA from what it stores. Until `spel pda … --owner | --group …
+--register` records it, `send` refuses it ("isn't an account this wallet can witness") and
+`inspect` can't read it. For a PDA that already has history (joining an existing group vault),
+add `--rescan`.
 
-In `#[instruction]` function signatures, all `AccountWithMetadata` / `Vec<AccountWithMetadata>` parameters must come before any instruction argument parameters. The macro relies on this ordering.
+### Inference finds sync messages, not async credits
 
-```rust
-// WRONG — argument before account
-#[instruction]
-pub fn bad(amount: u64, #[account(signer)] user: AccountWithMetadata) -> SpelResult { ... }
+A private call's undeclared actors come from the wallet's simulation, one per retry. A sync
+message to an undeclared actor stops the simulation, so it's found. An async credit to an
+undeclared account isn't: it's left for its recipient. Declare `ACCOUNT@native` when the credit
+should apply in the transaction (the caller's own balance, or a successor vault's), and name a
+foreign private recipient with `--seal` / `--recover`.
 
-// RIGHT — accounts first, then arguments
-#[instruction]
-pub fn good(#[account(signer)] user: AccountWithMetadata, amount: u64) -> SpelResult { ... }
-```
+### Seal from private execution, recover from public execution
 
-### Vec<AccountWithMetadata> must be the last account parameter
+A credit sent by a private actor (a private vault's balance) is sealed: `--seal DEST`. A credit
+sent by a public actor can't be sealed, so it needs a recovery binding: `--recover DEST`, which
+publishes its amount and sender. Using `--seal` for a public sender makes the transaction
+revert.
 
-Variable-length (rest) accounts consume all remaining accounts in the pre_states array. There can be at most one, and it must be the last account parameter.
+### A public payee is declared, not sealed
 
-### Instruction functions cannot have self
+`--seal` / `--recover` refuse a public account. Declare it under the program its credit goes
+to (`--actor bob@token`, `--actor bob@native`): declaring `(bob, native)` doesn't deliver a
+token credit to `(bob, token)`. Paying a brand-new public account from a private call is
+refused in simulation with `UnadmittedPublicActor`: no transaction vouches for it. Fund it once
+first.
 
-All `#[instruction]` functions must be free functions (no `self`, `&self`, or `&mut self`).
+### A credit to your own private account waits
 
-### External instruction enum must derive BorshSerialize + BorshDeserialize
+`--seal <your own private account>` addresses it by its keys, so the credit is pending
+(`wallet pending receive`), not applied in the transaction. To apply it in place, declare
+`ACCOUNT@native` instead.
 
-When using `#[lez_program(instruction = "my_core::Instruction")]`, the external enum must derive both `Serialize`/`Deserialize` (serde) AND `BorshSerialize`/`BorshDeserialize` for correct zkVM serialization.
+## Values
 
-## CLI Usage
+### Wide integers are strings in `inspect` output
 
-### Instruction names accept either snake_case or kebab-case
+`"balance": "700"`, not `700`: u64/u128 keep their precision in any JSON reader.
 
-`create_proposal` in Rust can be invoked as either `create-proposal` or
-`create_proposal` — the CLI matches on both forms.
+### Message fields: labels, `none`, JSON
 
-### Account flags are just `--{name}`
+Account fields take wallet labels in `send` (not in `encode`). `Option` fields take `none`.
+Structs and enum payloads take JSON objects; quote them for the shell.
 
-An account parameter named `owner` is passed as `--owner <ACCOUNT_ID>`. There is
-no `-account` suffix.
+### Global options vs message fields
 
-```bash
-spel initialize --owner Public/5ig8kHkv...
-```
+Options like `--type`, `--data`, `--program`, `--idl`, `--fee-payer` and `--binary` are read
+anywhere before `--`. Put the message after `--` so a field with one of those names isn't taken
+as a global option. Without it, `send` and `encode` stop when one after the message name matches
+a field ("Put `--` before the message name"); one that matches no field is silently taken as the
+global option. After `--`, a global option is an unknown field.
 
-### `--program` accepts name, hex, or file path
+### A message named like a command
 
-`--program <value>` resolves in three ways:
-1. If `<value>` matches a name in `spel.toml`'s `[programs.<name>]`, the IDL and binary are loaded from that entry.
-2. Else, if `<value>` is a 64-character hex string, it's used directly as the program ID (no binary load).
-3. Else, `<value>` is treated as a file path to the ELF binary.
-
-The hex form replaces the deprecated `--program-id <HEX>`. The 64-char hex comes from `spel inspect` (ImageID hex bytes row), not the decimal or comma-separated format.
-
-### Mix global and instruction flags with `--`
-
-Without a `spel.toml`, global options (`--idl`, `--program`, `--dry-run`) come before a `--` separator; the instruction and its `--arg` flags come after. Without `--`, the first instruction `--flag` is swallowed by the global parser and the command errors out.
-
-```bash
-spel -i idl.json -p prog.bin -- increment --amount 5 --owner <BASE58>
-```
-
-With `spel.toml` there are no global flags in play, so `--` is not needed.
-
-### `--dry-run` has two formats
-
-`--dry-run` and `--dry-run=text` print a human-readable summary (accounts, arguments, instruction data, signer nonces). `--dry-run=json` emits a JSON document with the same data — in JSON mode, all human output is suppressed so the result is pipeable to `jq`. Numeric values over 53 bits (`u128`, nonces) are emitted as decimal strings to avoid precision loss.
-
-### Account IDs accept both base58 and hex
-
-When passing account IDs, both base58 strings and 64-char hex strings (with optional `0x` prefix) are accepted.
-
-## Build and Deploy
-
-### Rust nightly toolchain required
-
-SPEL programs compile for the RISC Zero zkVM, which requires the nightly Rust toolchain. Ensure `rustup install nightly` has been run.
-
-### Binary path for deployed programs
-
-The compiled binary lives at `methods/guest/target/riscv32im-risc0-zkvm-elf/docker/{name}.bin`. This path is used with `-p` flag or in the Makefile.
-
-### NSSA_WALLET_HOME_DIR environment variable
-
-The CLI reads the wallet from the `NSSA_WALLET_HOME_DIR` environment variable. Ensure it is set before running transactions.
-
-## Testing
-
-### main() is cfg-gated for tests
-
-The generated `main()` is wrapped in `#[cfg(not(test))]`, so instruction handler functions are directly callable in host-side unit tests without zkVM.
-
-```rust
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_handler() {
-        let acc = AccountWithMetadata { /* ... */ };
-        let result = my_program::my_instruction(acc);
-        assert!(result.is_ok());
-    }
-}
-```
+`spel --idl X -- <message> --help` runs the command when the message shares its name (`transfer`,
+`inspect`, `tx`, …). `spel --idl X encode <message> --help` always shows the message.

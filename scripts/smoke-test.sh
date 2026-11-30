@@ -1,208 +1,183 @@
 #!/usr/bin/env bash
-# spel-framework end-to-end smoke test
-# Tests the full pipeline: init → build guest → deploy → submit tx
+# End-to-end smoke test: `spel init` → guest build → IDL → deploy → public sends (dry runs,
+# `encode`, a refused unsigned call) → `spel transfer` and private sends → tx lookups →
+# program-info → upgrade (refused from another wallet and for the deployed code) → finalize,
+# against a local standalone sequencer.
 #
-# Prerequisites:
-#   - spel in PATH (cargo install --path spel)
-#   - cargo-risczero installed (cargo risczero --version)
-#   - Docker running (for risc0 guest builds)
-#   - sequencer_service in PATH or ~/bin/
+# Usage: LEZ_DIR=<logos-execution-zone checkout> scripts/smoke-test.sh [WORK_DIR]
+#
+# Needs Docker and cargo-risczero (the guest builds in Docker), the r0vm 3.1 server (rzup; the
+# sequencer and private sends prove with it), python3 and curl, and in LEZ_DIR,
+# checked out at the LEZ version spel links (the tag or rev in spel-cli/Cargo.toml), a standalone
+# sequencer and the wallet:
+#
+#     cargo build --release --features standalone -p sequencer_service
+#     cargo build --release -p wallet
+#
+# Environment:
+#   LEZ_DIR         the LEZ checkout (required)
+#   SEQUENCER_BIN   default: $LEZ_DIR/target/release/sequencer_service
+#   WALLET_BIN      default: $LEZ_DIR/target/release/wallet, else `wallet` on PATH
+#   SPEL_BIN        default: built from this checkout (release)
+#   SPEL_INIT_ARGS  `spel init` flags (spel-attrs, and --lez-tag/--lez-rev when LEZ_DIR isn't
+#                   at `spel init`'s default tag); default: --spel-path <this checkout>
+#   WORK_DIR        default: ${TMPDIR:-/tmp}/spel-smoke
+#
+# Everything it writes (project, sequencer home, wallet home, logs) stays in WORK_DIR, which
+# it recreates. The sequencer listens on 127.0.0.1:3040, where LEZ's debug wallet config points.
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-WORK_DIR="${WORK_DIR:-/tmp/spel-smoke-test}"
-SEQUENCER_PORT="${SEQUENCER_PORT:-3040}"
-SEQUENCER_URL="http://127.0.0.1:${SEQUENCER_PORT}"
-PROJECT_NAME="smoke_test_program"
-LOG_DIR="${WORK_DIR}/logs"
+# shellcheck source=lib/e2e.sh
+source "$(dirname "$0")/lib/e2e.sh"
+e2e_init SMOKE "${TMPDIR:-/tmp}/spel-smoke" "$@"
+e2e_scaffold smoke-counter
+e2e_chain
+e2e_deploy
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
+# ─── Public ───────────────────────────────────────────────────────────────
 
-log() { echo -e "${GREEN}[SMOKE]${NC} $*"; }
-warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-fail() { echo -e "${RED}[FAIL]${NC} $*"; exit 1; }
-
-cleanup() {
-    log "Cleaning up..."
-    if [ -n "${SEQ_PID:-}" ] && kill -0 "$SEQ_PID" 2>/dev/null; then
-        kill "$SEQ_PID" 2>/dev/null || true
-        wait "$SEQ_PID" 2>/dev/null || true
-    fi
-}
-trap cleanup EXIT
-
-# ─── Prerequisites ────────────────────────────────────────────────────────
-
-log "Checking prerequisites..."
-
-command -v spel >/dev/null 2>&1 || fail "spel not found in PATH"
-command -v cargo >/dev/null 2>&1 || fail "cargo not found"
-command -v cargo-risczero >/dev/null 2>&1 || warn "cargo-risczero not found — guest build may fail"
-docker info >/dev/null 2>&1 || warn "Docker not running — guest build may fail"
-
-LSSA_DIR="${LSSA_DIR:-$HOME/lssa}"
-SEQUENCER_BIN=""
-if command -v sequencer_service >/dev/null 2>&1; then
-    SEQUENCER_BIN="sequencer_service"
-elif [ -x "$HOME/bin/sequencer_service" ]; then
-    SEQUENCER_BIN="$HOME/bin/sequencer_service"
-elif [ -x "$LSSA_DIR/target/release/sequencer_service" ]; then
-    SEQUENCER_BIN="$LSSA_DIR/target/release/sequencer_service"
-elif [ -x "$LSSA_DIR/target/debug/sequencer_service" ]; then
-    SEQUENCER_BIN="$LSSA_DIR/target/debug/sequencer_service"
-else
-    warn "sequencer_service not found — will skip deploy/submit steps"
-fi
-
-# ─── Step 1: Scaffold project ────────────────────────────────────────────
-
-log "Step 1: Scaffolding project..."
-rm -rf "$WORK_DIR"
-mkdir -p "$WORK_DIR" "$LOG_DIR"
-cd "$WORK_DIR"
-
-spel init "$PROJECT_NAME" > "$LOG_DIR/init.log" 2>&1 || fail "spel init failed (see $LOG_DIR/init.log)"
-cd "$PROJECT_NAME"
-
-# Verify scaffold structure
-[ -f "Cargo.toml" ] || fail "Missing Cargo.toml"
-[ -f "Makefile" ] || fail "Missing Makefile"
-[ -d "methods/guest/src/bin" ] || fail "Missing guest binary dir"
-log "  ✅ Project scaffolded"
-
-# ─── Step 2: Build guest binary ───────────────────────────────────────────
-
-log "Step 2: Building guest binary (this may take a while)..."
-make build > "$LOG_DIR/build.log" 2>&1 || fail "Guest build failed (see $LOG_DIR/build.log)"
-
-GUEST_BIN=$(find . -name "*.bin" -path "*/riscv32im*" | head -1)
-[ -n "$GUEST_BIN" ] || fail "No guest binary found after build"
-log "  ✅ Guest binary built: $GUEST_BIN"
-
-# ─── Step 3: Generate IDL ────────────────────────────────────────────────
-
-log "Step 3: Generating IDL..."
-make idl > "$LOG_DIR/idl.log" 2>&1 || fail "IDL generation failed (see $LOG_DIR/idl.log)"
-
-IDL_FILE=$(find . -name "*-idl.json" | head -1)
-[ -n "$IDL_FILE" ] || fail "No IDL file found after generation"
-
-# Validate IDL is valid JSON with instructions
-python3 -c "
+log "Public sends..."
+step new-alice "$WALLET_BIN" account new public --label alice
+send 0 public-increment send --root alice --signer alice --fee-payer "$FEE_PAYER" -- increment --by 2
+send 0 public-increment-2 send --root alice --signer alice --fee-payer "$FEE_PAYER" -- increment --by 3
+count_is "alice@$PROGRAM" 5
+# A dry run prints the plan and sends nothing.
+send 0 public-dry-run send --root alice --signer alice --fee-payer "$FEE_PAYER" --dry-run -- increment --by 1
+grep -q "Dry run: nothing sent." "$LOG_DIR/public-dry-run.log" || fail "public-dry-run: no dry-run notice"
+send 0 public-dry-run-json send --root alice --signer alice --fee-payer "$FEE_PAYER" --dry-run=json -- increment --by 1
+step encode "$SPEL_BIN" encode increment --by 1
+python3 - "$LOG_DIR/public-dry-run-json.log" "$(tail -1 "$LOG_DIR/encode.log")" <<'PY' \
+    || fail "unexpected dry-run plan (see $LOG_DIR/public-dry-run-json.log)"
 import json, sys
-with open('$IDL_FILE') as f:
-    idl = json.load(f)
-assert 'instructions' in idl, 'IDL missing instructions'
-assert len(idl['instructions']) > 0, 'IDL has no instructions'
-print(f'  IDL: {len(idl[\"instructions\"])} instructions')
-" || fail "IDL validation failed"
-log "  ✅ IDL generated: $IDL_FILE"
+plan = json.load(open(sys.argv[1]))
+assert plan["message"]["name"] == "Increment", plan["message"]
+assert plan["message"]["hex"] == sys.argv[2].strip().removeprefix("0x"), (plan["message"], sys.argv[2])
+assert len(plan["signers"]) == 1 and plan["fee_payer"], plan
+assert not plan["private"], plan
+PY
+count_is "alice@$PROGRAM" 5
+# Without --signer the counter refuses (it asserts authorization): refused in simulation, exit 2.
+send 2 public-unsigned send --root alice --fee-payer "$FEE_PAYER" -- increment --by 1
+count_is "alice@$PROGRAM" 5
 
-# ─── Step 4: Deploy to sequencer ─────────────────────────────────────────
+# ─── Private ──────────────────────────────────────────────────────────────
 
-if [ -z "$SEQUENCER_BIN" ]; then
-    warn "Skipping deploy/submit (no sequencer)"
-    log "Smoke test passed (scaffold + build + IDL only)"
-    exit 0
-fi
+log "Private sends..."
+step new-carol "$WALLET_BIN" account new private --label carol
+# A private call pays its fee from a private account, so fund carol first.
+step fund-carol "$SPEL_BIN" transfer --from "$FEE_PAYER" --to carol --amount 1000000000
+send 0 private-increment send --root carol --signer carol -- increment --by 7
+count_is "carol@$PROGRAM" 7
+send 2 private-unsigned send --root carol -- increment --by 1
+count_is "carol@$PROGRAM" 7
 
-log "Step 4: Starting sequencer and deploying..."
+# ─── Transactions ─────────────────────────────────────────────────────────
 
-# Kill any existing sequencer
-pgrep -f 'sequencer_service.*configs' | xargs -r kill 2>/dev/null || true
-sleep 1
+log "Transactions..."
+# send prints the hash on stdout, its own line in the step's log.
+tx_hash() {
+    grep -E '^[0-9a-f]{64}$' "$LOG_DIR/$1.log" | tail -1
+}
+# Expect `spel tx HASH --format json` to satisfy $2 (a Python expression on `tx`).
+tx_is() {
+    local hash="$1" check="$2"
+    "$SPEL_BIN" tx "$hash" --format json > "$LOG_DIR/tx.log" 2>&1 \
+        || { cat "$LOG_DIR/tx.log" >&2; fail "spel tx $hash failed"; }
+    python3 -c 'import json, sys; tx = json.load(open(sys.argv[1])); sys.exit(not eval(sys.argv[2]))' \
+        "$LOG_DIR/tx.log" "$check" || fail "spel tx $hash: expected $check (see $LOG_DIR/tx.log)"
+}
+PUBLIC_TX="$(tx_hash public-increment)"
+[ -n "$PUBLIC_TX" ] || fail "no hash in $LOG_DIR/public-increment.log"
+tx_is "$PUBLIC_TX" "tx['status'] == 'applied' and tx['kind'] == 'public' \
+    and tx['root']['message']['name'] == 'Increment' and tx['root']['message']['fields']['by'] == '2' \
+    and tx['root']['label'] == 'alice' and any(s['label'] == 'alice' for s in tx['signers']) \
+    and tx['fee']['account'] == '$FEE_PAYER' \
+    and int(tx['charged']['total']) > 0 \
+    and int(tx['charged']['total']) + int(tx['charged']['refund']) <= int(tx['fee']['max_fee'])"
+step tx-text "$SPEL_BIN" tx "$PUBLIC_TX"
+grep -q "applied in block" "$LOG_DIR/tx-text.log" || fail "tx: no status line (see $LOG_DIR/tx-text.log)"
+grep -q "^charged   " "$LOG_DIR/tx-text.log" || fail "tx: no charged line (see $LOG_DIR/tx-text.log)"
+grep -q "^Fee charged: " "$LOG_DIR/public-increment.log" \
+    || fail "public-increment: send didn't report its fee (see $LOG_DIR/public-increment.log)"
+PRIVATE_TX="$(tx_hash private-increment)"
+[ -n "$PRIVATE_TX" ] || fail "no hash in $LOG_DIR/private-increment.log"
+tx_is "$PRIVATE_TX" "tx['status'] == 'applied' and tx['kind'] == 'private' \
+    and tx['private']['actions'] >= 1 and int(tx['charged']['total']) > 0"
+expect_exit tx-unknown 1 "$SPEL_BIN" tx "$(printf '0%.0s' $(seq 64))"
+grep -q "isn't in any block" "$LOG_DIR/tx-unknown.log" \
+    || fail "tx-unknown: wrong reason (see $LOG_DIR/tx-unknown.log)"
 
-# Clean old state
-rm -rf "${LSSA_DIR}/.sequencer_db" "${LSSA_DIR}/rocksdb"
+# ─── Upgrade ──────────────────────────────────────────────────────────────
 
-# Start sequencer with lssa configs
-SEQ_CONFIGS="${LSSA_DIR}/sequencer/service/configs/debug"
-if [ ! -d "$SEQ_CONFIGS" ]; then
-    fail "Sequencer configs not found at $SEQ_CONFIGS"
-fi
+log "Upgrade..."
+ADDRESS="$(sed -n 's/^address = "\(.*\)"/\1/p' spel.toml)"
+BINARY="guest/target/riscv32im-risc0-zkvm-elf/docker/$PROGRAM.bin"
+OLD_IMAGE="$("$SPEL_BIN" program-id "$BINARY" --format hex)"
 
-cd "$LSSA_DIR"
-RUST_LOG=info $SEQUENCER_BIN "$SEQ_CONFIGS/sequencer_config.json" > "$LOG_DIR/sequencer.log" 2>&1 &
-SEQ_PID=$!
-cd "$WORK_DIR/$PROJECT_NAME"
+# Expect `program-info --format json`'s field $1 (a Python expression on `info`) to be true;
+# the rest are program-info's arguments, logged as program-info.log.
+info_is() {
+    local check="$1"; shift
+    "$SPEL_BIN" program-info --format json "$@" > "$LOG_DIR/program-info.log" 2>&1 \
+        || { cat "$LOG_DIR/program-info.log" >&2; fail "program-info $* failed"; }
+    python3 -c 'import json, sys; info = json.load(open(sys.argv[1])); sys.exit(not eval(sys.argv[2]))' \
+        "$LOG_DIR/program-info.log" "$check" \
+        || fail "program-info $*: expected $check (see $LOG_DIR/program-info.log)"
+}
+info_is "info['image_id'] == '$OLD_IMAGE' and not info['immutable'] and info['upgradable_by_this_wallet'] \
+    and info['name'] == '$PROGRAM' and len(info['segments']) >= 1" --verify
+step program-info-text "$SPEL_BIN" program-info "$ADDRESS" --verify
+grep -q "is the deployed code" "$LOG_DIR/program-info-text.log" \
+    || fail "program-info: not verified (see $LOG_DIR/program-info-text.log)"
 
-# Wait for sequencer to be ready (up to 60s)
-log "  Waiting for sequencer (PID $SEQ_PID)..."
-for i in $(seq 1 60); do
-    if curl -s -o /dev/null -w '%{http_code}' "$SEQUENCER_URL" 2>/dev/null | grep -qE '(200|405)'; then
-        log "  Sequencer up after ${i}s"
-        break
-    fi
-    if ! kill -0 "$SEQ_PID" 2>/dev/null; then
-        fail "Sequencer died (see $LOG_DIR/sequencer.log)"
-    fi
-    sleep 1
-done
+# Another wallet doesn't hold the header's key: refused before anything is paid.
+e2e_wallet "$WORK_DIR/wallet-b"
+FEE_PAYER_B="$(lez_fee_payer "$WALLET_BIN")"
+[ -n "$FEE_PAYER_B" ] || fail "couldn't import the funded debug account into wallet B"
+info_is "not info['upgradable_by_this_wallet']"
+expect_exit upgrade-other-wallet 1 "$SPEL_BIN" upgrade --fee-payer "$FEE_PAYER_B"
+grep -q "only the wallet that deployed it" "$LOG_DIR/upgrade-other-wallet.log" \
+    || fail "upgrade-other-wallet: wrong reason (see $LOG_DIR/upgrade-other-wallet.log)"
+e2e_wallet "$WORK_DIR/wallet"
 
-if ! curl -s -o /dev/null -w '%{http_code}' "$SEQUENCER_URL" 2>/dev/null | grep -qE '(200|405)'; then
-    fail "Sequencer failed to start after 60s (see $LOG_DIR/sequencer.log)"
-fi
+# The deployed code again: nothing to upload.
+expect_exit upgrade-same 1 "$SPEL_BIN" upgrade --fee-payer "$FEE_PAYER"
+grep -q "the code already deployed" "$LOG_DIR/upgrade-same.log" \
+    || fail "upgrade-same: wrong reason (see $LOG_DIR/upgrade-same.log)"
 
-# Deploy using wallet CLI (same as `make deploy`)
-GUEST_BIN_ABS="$(cd "$(dirname "$GUEST_BIN")" && pwd)/$(basename "$GUEST_BIN")"
-IDL_FILE_ABS="$(cd "$(dirname "$IDL_FILE")" && pwd)/$(basename "$IDL_FILE")"
+# Version 2 counts tenfold.
+sed -i.bak 's/checked_add(by)/checked_add(10 * by)/' "${PROGRAM}_program/src/lib.rs"
+rm -f "${PROGRAM}_program/src/lib.rs.bak"
+grep -q 'checked_add(10 \* by)' "${PROGRAM}_program/src/lib.rs" || fail "couldn't change the counter"
+step guest-rebuild make build
+NEW_IMAGE="$("$SPEL_BIN" program-id "$BINARY" --format hex)"
+[ "$NEW_IMAGE" != "$OLD_IMAGE" ] || fail "the rebuilt guest has the old ImageID"
+# Not deployed yet: the local build isn't the deployed code.
+expect_exit program-info-stale 2 "$SPEL_BIN" program-info --verify
+grep -q "is not the deployed code" "$LOG_DIR/program-info-stale.log" \
+    || fail "program-info-stale: wrong verdict (see $LOG_DIR/program-info-stale.log)"
 
-WALLET_BIN=""
-if command -v wallet >/dev/null 2>&1; then
-    WALLET_BIN="wallet"
-elif [ -x "$LSSA_DIR/target/release/wallet" ]; then
-    WALLET_BIN="$LSSA_DIR/target/release/wallet"
-elif [ -x "$LSSA_DIR/target/debug/wallet" ]; then
-    WALLET_BIN="$LSSA_DIR/target/debug/wallet"
-else
-    warn "wallet CLI not found — skipping deploy/submit"
-    log "Smoke test passed (scaffold + build + IDL + sequencer start)"
-    exit 0
-fi
+"$SPEL_BIN" upgrade --fee-payer "$FEE_PAYER" > "$LOG_DIR/upgrade.out" 2> "$LOG_DIR/upgrade.log" \
+    || { tail -40 "$LOG_DIR/upgrade.log" >&2; fail "upgrade failed (see $LOG_DIR/upgrade.log)"; }
+[ "$(cat "$LOG_DIR/upgrade.out")" = "$ADDRESS" ] \
+    || fail "upgrade printed $(cat "$LOG_DIR/upgrade.out"), expected the unchanged address $ADDRESS"
+log "  $ADDRESS: ImageID $OLD_IMAGE → $NEW_IMAGE"
+info_is "info['image_id'] == '$NEW_IMAGE' and info['verify']['matches']" --verify
+# The state stays; the new code runs, in public and in private calls (spel.toml's binary is v2).
+send 0 upgraded-public send --root alice --signer alice --fee-payer "$FEE_PAYER" -- increment --by 1
+count_is "alice@$PROGRAM" 15
+send 0 upgraded-private send --root carol --signer carol -- increment --by 1
+count_is "carol@$PROGRAM" 17
 
-export NSSA_WALLET_HOME_DIR="${NSSA_WALLET_HOME_DIR:-${LSSA_DIR}/wallet/configs/debug}"
-WALLET_PASSWORD="${WALLET_PASSWORD:-test}"
+log "Finalize..."
+step finalize "$SPEL_BIN" finalize --fee-payer "$FEE_PAYER"
+info_is "info['immutable'] and not info['upgradable_by_this_wallet'] and info['image_id'] == '$NEW_IMAGE'"
+expect_exit upgrade-immutable 1 "$SPEL_BIN" upgrade --fee-payer "$FEE_PAYER"
+grep -q "is immutable" "$LOG_DIR/upgrade-immutable.log" \
+    || fail "upgrade-immutable: wrong reason (see $LOG_DIR/upgrade-immutable.log)"
+expect_exit finalize-again 1 "$SPEL_BIN" finalize --fee-payer "$FEE_PAYER"
+grep -q "is immutable" "$LOG_DIR/finalize-again.log" \
+    || fail "finalize-again: wrong reason (see $LOG_DIR/finalize-again.log)"
 
-# LEZ v0.2.5 deploys through program_loader: `spel deploy` creates the header +
-# segment accounts and prints the program address. They hold nothing, so the
-# debug genesis account pays (scripts/lib/fee-payer.sh).
-export LEE_WALLET_HOME_DIR="$NSSA_WALLET_HOME_DIR"
-source "$SCRIPT_DIR/lib/fee-payer.sh"
-FEE_PAYER="${FEE_PAYER:-$(lez_fee_payer "$WALLET_BIN" "$WALLET_PASSWORD")}"
-[ -n "$FEE_PAYER" ] || fail "Could not import the debug genesis account as fee payer"
-log "  Fee payer: $FEE_PAYER"
-PROGRAM_ADDRESS=$(spel deploy "$GUEST_BIN_ABS" --fee-payer "$FEE_PAYER" 2> "$LOG_DIR/deploy.log") \
-    || fail "Deploy failed (see $LOG_DIR/deploy.log)"
-log "  ✅ Program deployed at $PROGRAM_ADDRESS"
-
-# ─── Step 5: Submit a transaction ─────────────────────────────────────────
-
-log "Step 5: Submitting test transaction..."
-
-# Get the first instruction name from IDL
-FIRST_IX=$(python3 -c "
-import json
-with open('$IDL_FILE') as f:
-    idl = json.load(f)
-print(idl['instructions'][0]['name'])
-")
-
-# Try submitting the first instruction (may fail if it needs specific args — that's OK)
-SEQUENCER_URL="$SEQUENCER_URL" spel --idl "$IDL_FILE_ABS" -p "$PROGRAM_ADDRESS" --fee-payer "$FEE_PAYER" \
-    "$FIRST_IX" > "$LOG_DIR/submit.log" 2>&1 \
-    && log "  ✅ Transaction submitted" \
-    || warn "Submit failed (may need args — see $LOG_DIR/submit.log). Deploy was successful."
-
-# ─── Done ─────────────────────────────────────────────────────────────────
-
-log ""
-log "🎉 Smoke test PASSED!"
-log "  Project: $WORK_DIR/$PROJECT_NAME"
-log "  Guest:   $GUEST_BIN"
-log "  IDL:     $IDL_FILE"
-log "  Logs:    $LOG_DIR/"
+log "🎉 Smoke test passed. Logs: $LOG_DIR"
