@@ -96,12 +96,15 @@
 - **`spel transfer --from A --to B --amount N`:** native balance between any accounts the wallet
   can act for, including group-shared private PDAs, or to `keys:FILE`.
 
-- **Signing in several wallets** is back, for v0.4 public transactions. `send --co-signer
-  ACCOUNT --export FILE` writes the transaction with its fee measured (simulated with every
-  signer authorized) and this wallet's signers signed; `spel sign FILE [--yes]` checks the
-  signatures, shows what the message does (decoded with the root program's IDL), and signs for
-  this wallet's missing signers; `spel submit FILE` sends it once every signer signed. The file
-  format is version 2 (JSON over the Borsh `public_transaction::Message`).
+- **Signing in several wallets** is back, for v0.4 public transactions. Each signature covers
+  every signer's next key (LEZ rotates a public account's key with every nonce), so it takes two
+  rounds. `send --co-signer ACCOUNT --export FILE` writes the transaction with its fee measured
+  (simulated with every signer authorized) and this wallet's signers' next keys, signed if it
+  holds every signer; `spel sign FILE [--yes]` checks the signatures against the signers' keys on
+  chain, shows what the message does (decoded with the root program's IDL), and adds this
+  wallet's next keys, then its signatures once every next key is in; it refuses a stale file. `spel
+  submit FILE` sends it once every signer signed. The file format is version 3 (JSON over the
+  Borsh `public_transaction::Message`, with a next key and signature per signer).
 - **`spel init <PROJECT>`** is back, for actor programs: it scaffolds a counter with a core
   crate, a handler crate with host tests, a risc0 guest (`lee_core::actor_entrypoint!`), a
   `spel.toml` and a Makefile (`build`, `idl`, `deploy`, `test`). It pins LEZ `v0.4.0-rc3`

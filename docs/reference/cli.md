@@ -203,41 +203,53 @@ and suggests `--signer` or `--fee-payer`.
 ### Signing in several wallets
 
 When a call needs a signature from an account whose key is in another wallet, the wallet that
-starts it exports the transaction instead of sending it, each other signer signs the file, and
-anyone submits it:
+starts it exports the transaction instead of sending it, the signers' wallets sign the file, and
+anyone submits it. On LEZ v0.4 a public account's key rotates with every nonce, and each
+signature covers every signer's next key, so signing takes two rounds: each signer's wallet adds
+its next key, then, once all are in, each signs. `spel sign` does whatever its wallet can, so
+with two wallets:
 
 ```bash
-# Wallet A: alice signs in wallet B; A's account pays
+# Wallet A: alice signs in wallet B; A's account pays. Adds the payer's next key.
 spel send --root alice --co-signer alice --fee-payer <A-ACCOUNT> --export increment.json -- increment --by 4
-# Wallet B: check what it does, add alice's signature
+# Wallet B: check what it does, add alice's next key; every next key is in, so alice signs
+spel sign increment.json
+# Wallet A: the payer signs
 spel sign increment.json
 # Anyone, once every signer signed
 spel submit increment.json
 ```
 
+With three or more wallets, the file goes round once for the next keys and once more for the
+signatures; the last wallet to add a next key signs in the same step. Each step prints who's next.
+An export whose wallet holds every signer is signed right away.
+
 A co-signer authorizes its actors like a `--signer`; only the signature comes later. The export
-fixes everything the signatures cover: each signer's nonce, the authorized accounts, and the
-fee, measured as `send` measures it (simulated with every signer authorized, priced at the base
-fees the wallet's fee headroom could reach). The payer is `--fee-payer`, else the first signer;
-it signs too. A call that reverts in simulation isn't written (exit `2`). Only public calls
-export: a co-signer is a public account, and not also a `--signer`. `--export` doesn't combine
-with `--dry-run`.
+fixes everything the signatures cover: each signer's nonce, the authorized actors, and the fee,
+measured as `send` measures it (simulated with every signer authorized, priced at the base fees
+the wallet's fee headroom could reach). The payer is `--fee-payer`, else the first signer; it
+signs too. A call that reverts in simulation isn't written (exit `2`). Only public calls export:
+a co-signer is a public account, and not also a `--signer`. `--export` doesn't combine with
+`--dry-run`.
 
-`spel sign FILE [--yes]` checks the signatures already in the file, prints the exporter's
-summary and, decoded from the message bytes, what the signature covers: the root, the message
-(with the root program's IDL from `spel.toml`, or `--idl`), the actors, the fee and the signers.
-It then signs for every missing signer whose key this wallet holds, after a prompt (`--yes` or
-`-y` skips it; without a terminal, it is required). A file every signer signed is left as it
-is; one this wallet holds no missing signer's key for is refused (exit `1`), as is a declined
-prompt. `spel submit FILE` refuses a file a signer
-hasn't signed or whose message changed after signing, then sends it and waits for its block:
-exit `0` included, `2` included but reverted, `1` otherwise. Submitting it again finds the same
-inclusion.
+`spel sign FILE [--yes]` checks the signatures already in the file against the signers' keys on
+chain, prints the exporter's summary and, decoded from the message bytes, what the signatures
+cover: the root, the message (with the root program's IDL from `spel.toml`, or `--idl`), the
+actors, the fee and each signer's state (signed, next key in, or missing). It then adds this
+wallet's signers' next keys and, once every signer's is in, their signatures, after a prompt
+(`--yes` or `-y` skips it; without a terminal, it is required). A file every signer signed is
+left as it is. It refuses (exit `1`) a file whose signature doesn't verify (the message or a next
+key changed after it signed), a stale one (a signer's nonce moved), one this wallet holds no
+signer's key for or has nothing to add to (its next keys are in, others' aren't), and a declined
+prompt. `spel submit FILE` refuses a file a signer hasn't signed or whose signature doesn't
+verify, then sends it and waits for its block: exit `0` included, `2` included but reverted, `1`
+otherwise. Submitting it again finds the same inclusion.
 
-The file is JSON: `version` (2), `summary`, `message` (the Borsh-encoded
-`public_transaction::Message`, hex; signatures cover its hash) and `witnesses`
-(`{public_key, signature}`). It goes stale when a signer's nonce moves or the fee no longer
-covers the base fees; export it again.
+The file is JSON: `version` (3), `summary`, `message` (the Borsh-encoded
+`public_transaction::Message`, hex) and `witnesses`: one row per signer whose next key is in, in
+account order, with `account`, `next` (its next key) and, once it signed, `auth_data`. Each
+signature covers the message's hash with every signer's next key. The file goes stale when a
+signer's nonce moves or the fee no longer covers the base fees; export it again.
 
 ### Private calls
 

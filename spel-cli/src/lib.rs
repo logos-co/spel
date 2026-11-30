@@ -608,8 +608,9 @@ pub async fn run() {
                         println!("{}", exchange::SIGN_USAGE);
                         println!();
                         println!("Check an exported transaction's signatures, show what it does (decoded");
-                        println!("with the root program's IDL from spel.toml, or --idl), and sign it for");
-                        println!("every missing signer whose key this wallet holds. --yes skips the prompt.");
+                        println!("with the root program's IDL from spel.toml, or --idl), and add what this");
+                        println!("wallet can: its signers' next keys, then, once every signer's next key is");
+                        println!("in, their signatures. --yes skips the prompt.");
                     } else {
                         println!("{}", exchange::SUBMIT_USAGE);
                         println!();
@@ -637,7 +638,7 @@ pub async fn run() {
                     wallet: Some(&wallet),
                     programs,
                 };
-                exchange::sign_command(rest, idl.as_ref(), &names);
+                exchange::sign_command(rest, &wallet, idl.as_ref(), &names).await;
                 return;
             },
             "pda" => {

@@ -145,14 +145,6 @@ pub fn parse_send_args(args: &[String]) -> Result<SendFlags, String> {
         }
     }
     flags.root = root.ok_or("missing --root <ACCOUNT>[@<PROGRAM>]")?;
-    if !flags.co_signers.is_empty() {
-        return Err(
-            "--co-signer: signing in several wallets is being ported to LEZ v0.4's key rotation, \
-             where every signer signs the others' next keys. --export works when this wallet \
-             holds every signer"
-                .into(),
-        );
-    }
     if !flags.co_signers.is_empty() && flags.export.is_none() {
         return Err(
             "--co-signer signs in another wallet: pass --export <FILE> to write the \
@@ -2326,6 +2318,34 @@ mod tests {
             let p = prepared(&private_call, Some(&format!("Private/{}", hex(4)))).unwrap();
             assert_eq!(p.fee_payer, Some(id(4)));
             assert!(!p.payer_declares);
+        }
+
+        #[test]
+        fn a_co_signer_authorizes_its_actors_and_signs_in_an_exported_file() {
+            let call = |extra: &str| {
+                format!(
+                    "--root {}@{} --co-signer {}{extra} -- transfer --to {} --amount 1",
+                    hex(1),
+                    hex(9),
+                    hex(1),
+                    hex(2)
+                )
+            };
+            let error = prepared(&call(""), None).err().expect("refused");
+            assert!(error.contains("pass --export"), "{error}");
+
+            let p = prepared(&call(" --export tx.json"), Some(&hex(4))).unwrap();
+            assert_eq!(p.signers, [id(1)]);
+            assert_eq!(p.co_signers, [id(1)]);
+            assert!(p.list[0].signs && p.list[0].authorized());
+
+            let error = prepared(
+                &call(&format!(" --export tx.json --signer {}", hex(1))),
+                None,
+            )
+            .err()
+            .expect("refused");
+            assert!(error.contains("is a --signer too"), "{error}");
         }
 
         #[test]

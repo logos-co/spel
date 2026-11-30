@@ -98,15 +98,20 @@ without the diff); `2` nothing changed (refused in simulation and not sent, reas
 private call stopped before sending; reverted, fee charged; or included as a no-op); `1` error
 or not included. stdout: the transaction hash only (printed once included).
 
-Several wallets: export, sign in each, submit.
+Several wallets: export, then two rounds of `sign` (every signature covers every signer's next
+key, so all next keys go in first), then submit.
 
 ```bash
-spel send --root alice --co-signer alice --fee-payer payer --export tx.json -- increment --by 4   # wallet A
-spel sign tx.json [--yes]        # wallet B: shows the decoded message, adds alice's signature
-spel submit tx.json              # any wallet: 0 included, 2 reverted, 1 refused (unsigned, tampered, stale)
+spel send --root alice --co-signer alice --fee-payer payer --export tx.json -- increment --by 4   # wallet A: payer's next key
+spel sign tx.json [--yes]        # wallet B: shows the decoded message, adds alice's next key, alice signs
+spel sign tx.json [--yes]        # wallet A: the payer signs
+spel submit tx.json              # any wallet: 0 included, 2 reverted, 1 refused (unsigned, tampered)
 ```
 
-The payer (`--fee-payer`, else the first signer) signs too. Public calls only (a private call
+`sign` adds what its wallet can (next keys; signatures once every next key is in) and prints
+who's next; it refuses a stale file (a nonce moved), a signature that doesn't verify, and a
+wallet with nothing to add. The file is version 3. The payer (`--fee-payer`, else the first
+signer) signs too. Public calls only (a private call
 is refused); refused in simulation exits `2`, nothing written. `sign` without a terminal needs
 `--yes` (else exit `1`); it decodes with the root program's spel.toml IDL, else `--idl`. A file
 goes stale when a signer's nonce moves.

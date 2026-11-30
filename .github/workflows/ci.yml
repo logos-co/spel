@@ -106,8 +106,6 @@ jobs:
         run: scripts/smoke-test.sh /tmp/spel-smoke
 
       - name: Run the multisig e2e
-        # Paused: signing in several wallets is being ported to LEZ v0.4's key rotation.
-        if: false
         env:
           LEZ_DIR: /tmp/lez
           SPEL_BIN: target/release/spel
