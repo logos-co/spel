@@ -253,7 +253,7 @@ async fn rewritable_header(wallet: &Wallet, program: AccountId) -> ProgramHeader
     let header = program_header(wallet, program)
         .await
         .unwrap_or_else(|e| fail(e));
-    let holds_key = wallet.get_account_public_signing_key(program).is_some();
+    let holds_key = wallet.get_account_initial_key(program).is_some();
     if let Some(refusal) = rewrite_refusal(program, &header, holds_key) {
         fail(refusal);
     }

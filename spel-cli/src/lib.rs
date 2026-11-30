@@ -637,7 +637,7 @@ pub async fn run() {
                     wallet: Some(&wallet),
                     programs,
                 };
-                exchange::sign_command(rest, &wallet, idl.as_ref(), &names);
+                exchange::sign_command(rest, idl.as_ref(), &names);
                 return;
             },
             "pda" => {

@@ -12,7 +12,7 @@ use payroll_core::{Message, Seat};
 /// If the seat doesn't authorize, opens twice, pays before opening, or the total paid would
 /// overflow. A panic refuses the message.
 pub fn handle_message(input: &ReceiveInput, message: Message) -> Response {
-    assert!(input.is_authorized, "the seat must authorize");
+    assert!(input.is_authorized(), "the seat must authorize");
     match message {
         Message::Open { treasury } => {
             assert!(input.pre_state.is_empty(), "the seat is already open");
@@ -43,10 +43,12 @@ mod tests {
     const EMPLOYEE: AccountId = AccountId::new([3; 32]);
 
     fn run(is_authorized: bool, seat: Option<Seat>, message: Message) -> Response {
+        let receiver = Actor::new(SEAT, AccountId::new([9; 32]));
         let input = ReceiveInput {
-            receiver: Actor::new(SEAT, AccountId::new([9; 32])),
+            receiver,
             from: None,
-            is_authorized,
+            // Authorized: the delivery carries a grant over the receiver.
+            grants: if is_authorized { [receiver].into() } else { Default::default() },
             pre_state: ActorState::from(seat.as_ref().map(encode).unwrap_or_default()),
             message: borsh::to_vec(&message).unwrap(),
         };

@@ -12,7 +12,7 @@ use lee::program::Program;
 use lee::AccountId;
 use lee_core::account::Actor;
 use lee_core::program::{ProgramHeader, ProgramId, PROGRAM_LOADER_ACCOUNT_ID};
-use program_loader_core::{ProgramSegment, MAX_PROGRAM_SEGMENTS};
+use program_loader_core::{LoaderActorState as _, ProgramSegment, MAX_PROGRAM_SEGMENTS};
 use serde_json::{json, Value};
 use wallet::WalletCore;
 
@@ -196,7 +196,7 @@ pub async fn program_info_command(
     let segments = segment_chain(&wallet, header.program_first_segment)
         .await
         .unwrap_or_else(|e| fail(e));
-    let holds_key = wallet.get_account_public_signing_key(address).is_some();
+    let holds_key = wallet.get_account_initial_key(address).is_some();
     drop(quiet);
 
     let info = ProgramInfo {

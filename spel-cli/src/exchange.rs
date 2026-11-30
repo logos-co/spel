@@ -1,39 +1,39 @@
-//! Public transactions that several wallets sign: `send --export`, `spel sign`, `spel submit`.
+//! Public transactions signed now and sent later: `send --export`, `spel sign`, `spel submit`.
 //!
-//! A public transaction carries one signature per signer over its message, and the message
-//! already holds what every signature commits to: each signer's nonce, the authorized accounts
-//! and the fee. So the exporting wallet builds the whole message (fetching the co-signers'
-//! nonces, measuring the fee with every signer authorized), signs for the keys it holds, and
-//! writes a file instead of sending. Each co-signer runs `spel sign FILE`, which checks the
-//! signatures already there, shows what the bytes say, and adds this wallet's. Once every signer
-//! has signed, anyone runs `spel submit FILE`.
+//! A public transaction carries one witness entry per signer, and since LEZ v0.4 rotates a
+//! public account's key with every nonce, each entry signs the message together with every
+//! signer's next key. So a wallet can sign only once all the next keys are known. This spel
+//! signs an exported transaction when this wallet holds every signer; signing in several
+//! wallets (`--co-signer`) is being ported.
 //!
 //! The file is JSON:
-//! - `version`: 2 (version 1 was the instruction-era format);
+//! - `version`: 3 (2 was the single-key format of LEZ v0.4.0-rc3, 1 the instruction era);
 //! - `summary`: what the exporter meant to send, rendered by it. `sign` shows it, but decodes
-//!   what the signature covers from `message` itself;
-//! - `message`: the Borsh-encoded `public_transaction::Message`, hex. Signatures cover its hash;
-//!   its signers are its nonces' accounts;
-//! - `witnesses`: `{public_key, signature}` pairs, in the order they were added. The order
-//!   doesn't matter to LEZ.
+//!   what the signatures cover from `message` itself;
+//! - `message`: the Borsh-encoded `public_transaction::Message`, hex. Its signers are its nonces'
+//!   accounts;
+//! - `witnesses`: one entry per signer, in the message's nonces (account id) order: the signer,
+//!   its authentication data and its next key, hex.
 //!
 //! A file goes stale when a signer's nonce moves (it sends something else) or the fee no longer
 //! covers the base fees: submitting then fails, and the flow starts over with a fresh export.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Write};
 use std::process;
 
 use common::transaction::LeeTransaction;
 use lee::privacy_preserving_transaction::circuit::{ProgramCatalog, Simulation};
-use lee::public_transaction::{Message, WitnessSet};
+use lee::public_transaction::{Message, WitnessEntry, WitnessSet};
+use lee::signature::{PublicAccountSecret, Signer};
 use lee::{
-    AccountId, FeeDeclaration, PublicAccountEvidence, PublicKey, PublicTransaction, Signature,
+    AccountId, Authority, FeeDeclaration, PublicAccountEvidence, PublicTransaction,
+    SignedTransaction as _,
 };
-use lee_core::account::Actor;
+use lee_core::account::{Actor, Nonce};
 use lee_core::native_token::NATIVE_TOKEN_PROGRAM_ID;
 use lee_core::program::PROGRAM_LOADER_ACCOUNT_ID;
+use lee_core::signing_key::{KeyType, SigningKeyState};
 use sequencer_service_rpc::RpcClient as _;
 use serde::{Deserialize, Serialize};
 use spel_framework_core::decode::decode_message;
@@ -43,19 +43,43 @@ use crate::hex::{hex_decode, hex_encode};
 use crate::send::{Names, Wallet, EXIT_NO_CHANGE};
 
 /// The file format this spel reads and writes.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 pub const SIGN_USAGE: &str = "Usage: spel sign <FILE> [--yes]";
 pub const SUBMIT_USAGE: &str = "Usage: spel submit <FILE>";
 
-/// One signature: the key that made it, and the signature over the message's hash.
+/// One signer's witness entry: its authentication data over the message and every signer's next
+/// key, and its own next key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Witness {
-    pub public_key: String,
-    pub signature: String,
+    pub account: String,
+    pub auth_data: String,
+    pub next: String,
 }
 
-/// A public transaction collecting its signatures.
+impl Witness {
+    fn from_entry(account: AccountId, entry: &WitnessEntry) -> Self {
+        Self {
+            account: account.to_string(),
+            auth_data: hex_encode(&entry.auth_data),
+            next: hex_encode(&borsh::to_vec(&entry.next).unwrap_or_default()),
+        }
+    }
+
+    fn entry(&self) -> Result<(AccountId, WitnessEntry), String> {
+        let account: AccountId = self
+            .account
+            .parse()
+            .map_err(|e| format!("a witness's account '{}': {e}", self.account))?;
+        let auth_data = hex_decode(&self.auth_data).map_err(|e| format!("{account}: {e}"))?;
+        let next = hex_decode(&self.next).map_err(|e| format!("{account}'s next key: {e}"))?;
+        let next: SigningKeyState = borsh::from_slice(&next)
+            .map_err(|e| format!("{account}'s next key: not a key state: {e}"))?;
+        Ok((account, WitnessEntry { auth_data, next }))
+    }
+}
+
+/// A public transaction with its witnesses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxFile {
     pub version: u32,
@@ -66,7 +90,7 @@ pub struct TxFile {
 }
 
 impl TxFile {
-    /// A file for `message`, with no signatures yet.
+    /// A file for `message`, with no witnesses yet.
     #[must_use]
     pub fn new(message: &Message, summary: String) -> Self {
         Self {
@@ -100,7 +124,7 @@ impl TxFile {
         fs::write(path, text).map_err(|e| format!("writing {path}: {e}"))
     }
 
-    /// The message the signatures cover. Its bytes must be its canonical encoding, so what a
+    /// The message the witnesses cover. Its bytes must be its canonical encoding, so what a
     /// signer is shown is exactly what they sign.
     ///
     /// # Errors
@@ -115,60 +139,54 @@ impl TxFile {
         Ok(message)
     }
 
-    /// The signatures, each checked: it verifies over the message's hash, by a key whose account
-    /// is a signer of it, at most one per signer.
+    /// The witness entries by signer, checked for shape: each names a signer of the message, at
+    /// most one per signer, in the message's nonces order. The sequencer checks the signatures.
     ///
     /// # Errors
-    /// On the first signature that fails one of those checks.
-    pub fn verified(&self, message: &Message) -> Result<BTreeMap<AccountId, Witness>, String> {
-        let hash = message.hash();
-        let mut verified = BTreeMap::new();
+    /// On the first entry that fails one of those checks.
+    pub fn entries(&self, message: &Message) -> Result<BTreeMap<AccountId, WitnessEntry>, String> {
+        let mut entries = BTreeMap::new();
+        let mut last: Option<AccountId> = None;
         for witness in &self.witnesses {
-            let key: PublicKey = witness
-                .public_key
-                .parse()
-                .map_err(|e| format!("a witness's public key '{}': {e}", witness.public_key))?;
-            let account = AccountId::from(&key);
-            let signature: Signature = witness
-                .signature
-                .parse()
-                .map_err(|e| format!("{account}'s signature: {e}"))?;
+            let (account, entry) = witness.entry()?;
             if !message.nonces.contains_key(&account) {
                 return Err(format!(
-                    "{account} signed, but isn't a signer of this transaction"
+                    "{account} has a witness, but isn't a signer of this transaction"
                 ));
             }
-            if !signature.is_valid_for(&hash, &key) {
+            if last.is_some_and(|last| last >= account) {
                 return Err(format!(
-                    "{account}'s signature doesn't verify: the message changed after it was signed"
+                    "{account}'s witness is out of order or repeated: one per signer, in account \
+                     order"
                 ));
             }
-            if verified.insert(account, witness.clone()).is_some() {
-                return Err(format!("{account} signed twice"));
-            }
+            last = Some(account);
+            entries.insert(account, entry);
         }
-        Ok(verified)
+        Ok(entries)
     }
 
-    /// Add this key's signature over `message`.
-    pub fn sign(&mut self, message: &Message, key: &lee::PrivateKey) {
-        self.witnesses.push(Witness {
-            public_key: PublicKey::new_from_private_key(key).to_string(),
-            signature: Signature::new(key, &message.hash()).to_string(),
-        });
+    /// Replace the witnesses with `set`'s, which signs `message`.
+    pub fn set_witnesses(&mut self, message: &Message, set: &WitnessSet) {
+        self.witnesses = message
+            .nonces
+            .keys()
+            .zip(set.entries())
+            .map(|(account, entry)| Witness::from_entry(*account, entry))
+            .collect();
     }
 
-    /// The transaction, once every signer has signed.
+    /// The transaction, once every signer has its witness.
     ///
     /// # Errors
-    /// If a signature doesn't verify, or a signer hasn't signed.
+    /// If an entry is malformed, or a signer has none.
     pub fn transaction(&self) -> Result<PublicTransaction, String> {
         let message = self.message()?;
-        let verified = self.verified(&message)?;
-        let missing = missing(&message, &verified);
+        let entries = self.entries(&message)?;
+        let missing = missing(&message, &entries);
         if !missing.is_empty() {
             return Err(format!(
-                "not signed by {}",
+                "no witness for {}",
                 missing
                     .iter()
                     .map(ToString::to_string)
@@ -176,27 +194,48 @@ impl TxFile {
                     .join(", ")
             ));
         }
-        let mut witnesses = Vec::with_capacity(verified.len());
-        for witness in verified.values() {
-            let key: PublicKey = witness.public_key.parse().map_err(|e| format!("{e}"))?;
-            let signature: Signature = witness.signature.parse().map_err(|e| format!("{e}"))?;
-            witnesses.push((signature, key));
-        }
-        let tx = PublicTransaction::new(message, WitnessSet::from_raw_parts(witnesses));
-        tx.check_stateless().map_err(|e| e.to_string())?;
+        let entries = entries.into_values().collect();
+        let tx = PublicTransaction::new(message, WitnessSet::from_raw_parts(entries));
+        tx.check_stateless()
+            .map_err(|e| format!("not a valid transaction: {e}"))?;
         Ok(tx)
     }
 }
 
-/// The signers that haven't signed.
+/// The signers without a witness.
 #[must_use]
-pub fn missing(message: &Message, verified: &BTreeMap<AccountId, Witness>) -> Vec<AccountId> {
+pub fn missing(message: &Message, entries: &BTreeMap<AccountId, WitnessEntry>) -> Vec<AccountId> {
     message
         .nonces
         .keys()
-        .filter(|account| !verified.contains_key(account))
+        .filter(|account| !entries.contains_key(account))
         .copied()
         .collect()
+}
+
+/// This wallet's signer for `account` at `nonce`, if it holds the account's secret. Like the
+/// wallet's own sends, it rotates to a Schnorr key.
+///
+/// # Errors
+/// If the account's current key type can't be read.
+pub async fn signer(
+    wallet: &Wallet,
+    account: AccountId,
+    nonce: Nonce,
+) -> Result<Option<Signer>, String> {
+    let Some(secret) = wallet
+        .storage()
+        .key_chain()
+        .pub_account_secret(account)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let current = wallet
+        .current_key_type(account)
+        .await
+        .map_err(|e| format!("reading {account}'s key: {e:#}"))?;
+    Ok(Some(Signer::new(&secret, nonce, current, KeyType::Schnorr)))
 }
 
 /// Why a transaction can't be built.
@@ -257,8 +296,8 @@ pub async fn build(
         states.insert(*actor, state);
     }
 
-    // A new account is admitted by its signature, or by evidence that it's public: its key, when
-    // this wallet holds it.
+    // A new account is admitted by its signature, or by evidence that it's public: its initial
+    // key, when this wallet holds it.
     let mut evidence = Vec::new();
     let mut admitted: BTreeSet<AccountId> = present.union(signers).copied().collect();
     for account in declared
@@ -269,10 +308,8 @@ pub async fn build(
         if admitted.contains(&account) {
             continue;
         }
-        if let Some(key) = wallet.get_account_public_signing_key(account) {
-            evidence.push(PublicAccountEvidence::Key(PublicKey::new_from_private_key(
-                key,
-            )));
+        if let Some(key) = wallet.get_account_initial_key(account) {
+            evidence.push(PublicAccountEvidence::Key(key));
             admitted.insert(account);
         }
     }
@@ -300,11 +337,23 @@ pub async fn build(
 
     let config = wallet.config();
     let budget = config.gas_limit.min(fee_core::market::MAX_GAS_EXEC);
+    // A signer's signature authorizes its declared actors.
+    let authorities: Vec<(Actor, Authority)> = declared
+        .iter()
+        .map(|actor| {
+            let authority = if signers.contains(&actor.account_id) {
+                Authority::Signer
+            } else {
+                Authority::None
+            };
+            (*actor, authority)
+        })
+        .collect();
     let mut message = Message::new(
         root,
         bytes,
-        declared,
-        nonces,
+        authorities,
+        nonces.clone(),
         Some(FeeDeclaration::new(payer, budget, 0, 0)),
         evidence,
     );
@@ -313,13 +362,19 @@ pub async fn build(
         admitted_accounts: Some(admitted),
     };
 
-    // Storage gas is priced on the signed transaction's wire size.
+    // Storage gas is priced on the signed transaction's wire size: signed by a stand-in key at each
+    // signer's nonce (a nonce-0 entry carries its initial key), its entries are the size the real
+    // ones will be.
     let unsigned = PublicTransaction::new(message.clone(), WitnessSet::from_raw_parts(Vec::new()));
-    let witness_bytes = size_of::<Signature>() + size_of::<PublicKey>();
-    let wire_bytes = borsh::to_vec(&LeeTransaction::Public(unsigned.clone()))
+    let stand_in = PublicAccountSecret::new([1; 32]);
+    let stand_ins: Vec<Signer> = nonces
+        .values()
+        .map(|nonce| Signer::new(&stand_in, *nonce, KeyType::Schnorr, KeyType::Schnorr))
+        .collect();
+    let signed = PublicTransaction::new(message.clone(), WitnessSet::sign(&message, &stand_ins));
+    let wire_bytes = borsh::to_vec(&LeeTransaction::Public(signed))
         .map_err(|e| failed(e.to_string()))?
-        .len()
-        + signers.len() * witness_bytes;
+        .len();
     let wire_bytes = u64::try_from(wire_bytes).unwrap_or(u64::MAX);
 
     let cycles = simulate(&unsigned, &simulation, &programs.catalog, budget, None)?;
@@ -357,7 +412,7 @@ pub async fn build(
         )?;
     }
 
-    message.execution.fee = Some(FeeDeclaration::new(payer, gas_limit, 0, max_fee));
+    message.fee = Some(FeeDeclaration::new(payer, gas_limit, 0, max_fee));
     Ok(Built { message, cycles })
 }
 
@@ -427,41 +482,47 @@ fn base_fee_ceilings(quote: &sequencer_service_rpc::FeeStateQuote, blocks: u64) 
     )
 }
 
-/// Sign `file` for every signer whose key this wallet holds, write it to `path`, and say who's
-/// left.
+/// Sign `file` for every signer, which this wallet must hold, and write it to `path`.
 ///
 /// # Errors
-/// If the file can't be written.
-pub fn export(
+/// If this wallet doesn't hold a signer, a key can't be read, or the file can't be written.
+pub async fn export(
     wallet: &Wallet,
     mut file: TxFile,
     path: &str,
     names: &Names<'_>,
 ) -> Result<(), String> {
     let message = file.message()?;
-    for signer in message.nonces.keys() {
-        if let Some(key) = wallet.get_account_public_signing_key(*signer) {
-            file.sign(&message, key);
-        }
+    let mut signers = Vec::with_capacity(message.nonces.len());
+    for (account, nonce) in &message.nonces {
+        let Some(signer) = signer(wallet, *account, *nonce).await? else {
+            return Err(format!(
+                "this wallet doesn't hold {}'s key: signing in several wallets is being ported \
+                 to LEZ v0.4's key rotation",
+                names.account_name(*account)
+            ));
+        };
+        signers.push(signer);
     }
+    file.set_witnesses(&message, &WitnessSet::sign(&message, &signers));
     file.save(path)?;
-    let verified = file.verified(&message)?;
+    let entries = file.entries(&message)?;
     eprintln!("✅ Written to {path}, not sent.");
-    print_signers(&message, &verified, names);
-    if missing(&message, &verified).is_empty() {
-        eprintln!("Every signer signed: spel submit {path}");
-    } else {
-        eprintln!("Each missing signer runs: spel sign {path}");
-    }
+    print_signers(&message, &entries, names);
+    eprintln!("Every signer signed: spel submit {path}");
     Ok(())
 }
 
-fn print_signers(message: &Message, verified: &BTreeMap<AccountId, Witness>, names: &Names<'_>) {
+fn print_signers(
+    message: &Message,
+    entries: &BTreeMap<AccountId, WitnessEntry>,
+    names: &Names<'_>,
+) {
     eprintln!("Signers:");
     for (account, nonce) in &message.nonces {
         eprintln!(
             "  {} {} (nonce {})",
-            if verified.contains_key(account) {
+            if entries.contains_key(account) {
                 "✅ signed "
             } else {
                 "⏳ missing"
@@ -508,11 +569,8 @@ fn print_message(message: &Message, idl: Option<&SpelIdl>, names: &Names<'_>) {
         ),
     }
     eprintln!("Actors:");
-    for actor in &message.public_context.actors {
-        let authorized = message
-            .public_context
-            .authorized_accounts
-            .contains(&actor.account_id);
+    for (actor, authority) in &message.public_context.actors {
+        let authorized = *authority == Authority::Signer;
         eprintln!(
             "  ({}, {}){}",
             names.account_name(actor.account_id),
@@ -520,7 +578,7 @@ fn print_message(message: &Message, idl: Option<&SpelIdl>, names: &Names<'_>) {
             if authorized { ", authorized" } else { "" }
         );
     }
-    match &message.execution.fee {
+    match &message.fee {
         Some(fee) => eprintln!(
             "Fee:     paid by {}, at most {} (gas limit {}, tip {})",
             names.account_name(fee.payer),
@@ -537,13 +595,13 @@ fn fail(message: impl std::fmt::Display) -> ! {
     process::exit(1);
 }
 
-/// `spel sign FILE [--yes]`.
-pub fn sign_command(args: &[String], wallet: &Wallet, idl: Option<&SpelIdl>, names: &Names<'_>) {
+/// `spel sign FILE [--yes]`: show what a file's message says and who signed it. Signing in
+/// several wallets is being ported, so a file this spel writes is already signed.
+pub fn sign_command(args: &[String], idl: Option<&SpelIdl>, names: &Names<'_>) {
     let mut path = None;
-    let mut yes = false;
     for arg in args {
         match arg.as_str() {
-            "--yes" | "-y" => yes = true,
+            "--yes" | "-y" => {},
             flag if flag.starts_with('-') => {
                 fail(format!("unknown sign option '{flag}'\n{SIGN_USAGE}"))
             },
@@ -552,65 +610,22 @@ pub fn sign_command(args: &[String], wallet: &Wallet, idl: Option<&SpelIdl>, nam
         }
     }
     let path = path.unwrap_or_else(|| fail(SIGN_USAGE));
-    let mut file = TxFile::load(&path).unwrap_or_else(|e| fail(e));
+    let file = TxFile::load(&path).unwrap_or_else(|e| fail(e));
     let message = file.message().unwrap_or_else(|e| fail(e));
-    let verified = file.verified(&message).unwrap_or_else(|e| fail(e));
+    let entries = file.entries(&message).unwrap_or_else(|e| fail(e));
 
     eprintln!("The exporter's summary (unchecked):");
     for line in file.summary.lines() {
         eprintln!("  {line}");
     }
     eprintln!();
-    eprintln!("What the signature covers, decoded from the message:");
+    eprintln!("What the signatures cover, decoded from the message:");
     print_message(&message, idl, names);
-    print_signers(&message, &verified, names);
-
-    let unsigned = missing(&message, &verified);
-    if unsigned.is_empty() {
-        eprintln!("Every signer signed: spel submit {path}");
-        return;
-    }
-    let signable: Vec<(AccountId, &lee::PrivateKey)> = unsigned
-        .into_iter()
-        .filter_map(|account| {
-            wallet
-                .get_account_public_signing_key(account)
-                .map(|key| (account, key))
-        })
-        .collect();
-    if signable.is_empty() {
-        fail("this wallet holds the key of no missing signer");
-    }
-    let accounts = signable
-        .iter()
-        .map(|(account, _)| names.account_name(*account))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if !yes {
-        if !io::stdin().is_terminal() {
-            fail(format!(
-                "not signed: confirm with --yes to sign for {accounts}"
-            ));
-        }
-        eprint!("Sign for {accounts}? [y/N] ");
-        io::stderr().flush().ok();
-        let mut answer = String::new();
-        io::stdin().lock().read_line(&mut answer).ok();
-        if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
-            eprintln!("Not signed, nothing written.");
-            process::exit(1);
-        }
-    }
-    for (_, key) in &signable {
-        file.sign(&message, key);
-    }
-    file.save(&path).unwrap_or_else(|e| fail(e));
-    let verified = file.verified(&message).unwrap_or_else(|e| fail(e));
-    eprintln!("✅ Signed for {accounts}: {path}");
-    if missing(&message, &verified).is_empty() {
+    print_signers(&message, &entries, names);
+    if missing(&message, &entries).is_empty() {
         eprintln!("Every signer signed: spel submit {path}");
     } else {
-        eprintln!("Pass it on to the missing signers: spel sign {path}");
+        fail("signing in several wallets is being ported to LEZ v0.4's key rotation");
     }
 }
 

@@ -13,7 +13,7 @@ pub const USAGE: &str = "Usage: spel init <PROJECT> [--lez-tag <TAG> | --lez-rev
 
 /// The LEZ tag a scaffold pins unless `--lez-tag` or `--lez-rev` says otherwise: the one this
 /// spel links.
-pub const DEFAULT_LEZ_TAG: &str = "v0.4.0-rc3";
+pub const DEFAULT_LEZ_TAG: &str = "v0.4.0-rc6";
 
 const LEZ_GIT: &str = "https://github.com/logos-blockchain/logos-execution-zone.git";
 const SPEL_GIT: &str = "https://github.com/logos-co/spel.git";
@@ -381,7 +381,7 @@ use {core}::{{CounterState, Message}};
 /// If the receiving account doesn't authorize, or the count would overflow. A panic refuses the
 /// message: the wallet's simulation reports it, and nothing is sent.
 pub fn handle_message(input: &ReceiveInput, message: Message) -> Response {{
-    assert!(input.is_authorized, "the counter's account must authorize");
+    assert!(input.is_authorized(), "the counter's account must authorize");
     let mut state = if input.pre_state.is_empty() {{
         CounterState::default()
     }} else {{
@@ -402,10 +402,12 @@ mod tests {{
     use lee_core::account::{{AccountId, Actor, ActorState}};
 
     fn run(is_authorized: bool, count: Option<u64>, message: Message) -> Response {{
+        let receiver = Actor::new(AccountId::new([1; 32]), AccountId::new([9; 32]));
         let input = ReceiveInput {{
-            receiver: Actor::new(AccountId::new([1; 32]), AccountId::new([9; 32])),
+            receiver,
             from: None,
-            is_authorized,
+            // Authorized: the delivery carries a grant over the receiver.
+            grants: if is_authorized {{ [receiver].into() }} else {{ Default::default() }},
             pre_state: ActorState::from(
                 count
                     .map(|count| borsh::to_vec(&CounterState {{ count }}).unwrap())

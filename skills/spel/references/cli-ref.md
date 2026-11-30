@@ -160,7 +160,7 @@ cd my-counter && make build idl && make deploy FEE_PAYER=<funded>
 
 A counter: `<snake>_core` (markers behind feature `idl`), `<snake>_program` (handler, host
 tests), `guest/` (risc0, Docker build), spel.toml, Makefile (`build`, `idl`, `deploy`, `test`).
-Defaults: LEZ `v0.4.0-rc3`, spel-attrs at this spel's commit.
+Defaults: LEZ `v0.4.0-rc6`, spel-attrs at this spel's commit.
 
 ### tx
 

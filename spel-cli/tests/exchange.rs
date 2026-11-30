@@ -1,143 +1,166 @@
 //! The exported-transaction file of `send --export`, `spel sign` and `spel submit`: what it
 //! accepts and what it refuses, without a sequencer.
 
+// Test helpers outside #[test] functions: clippy.toml's allow-*-in-tests covers only the tests.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn
+)]
+
 use std::collections::BTreeMap;
 
-use lee::public_transaction::Message;
-use lee::{AccountId, FeeDeclaration, PrivateKey, PublicKey};
+use lee::public_transaction::{Message, WitnessSet};
+use lee::signature::{authenticate, key_state, public_account_id, PublicAccountSecret, Signer};
+use lee::{AccountId, Authority, FeeDeclaration};
 use lee_core::account::{Actor, Nonce};
+use lee_core::signing_key::KeyType;
 use spel::exchange::{missing, TxFile, Witness, VERSION};
 
-#[allow(clippy::unwrap_used)] // a fixed, valid key
-fn key(byte: u8) -> PrivateKey {
-    PrivateKey::try_new([byte; 32]).unwrap()
-}
+const ALICE_NONCE: Nonce = Nonce(3);
+const PAYER_NONCE: Nonce = Nonce(7);
 
-fn account(key: &PrivateKey) -> AccountId {
-    AccountId::from(&PublicKey::new_from_private_key(key))
+fn secret(byte: u8) -> PublicAccountSecret {
+    PublicAccountSecret::new([byte; 32])
 }
 
 /// An increment of alice's counter, signed by alice and paid by `payer`.
-fn message(alice: &PrivateKey, payer: &PrivateKey, amount: u8) -> Message {
-    let program = AccountId::new([9; 32]);
-    let root = Actor::new(account(alice), program);
-    let nonces = BTreeMap::from([(account(alice), Nonce(3)), (account(payer), Nonce(7))]);
+fn message(alice: &PublicAccountSecret, payer: &PublicAccountSecret, amount: u8) -> Message {
+    let (alice, payer) = (public_account_id(alice), public_account_id(payer));
+    let root = Actor::new(alice, AccountId::new([9; 32]));
     Message::new(
         root,
         vec![0, amount, 0, 0, 0, 0, 0, 0, 0],
-        [root],
-        nonces,
-        Some(FeeDeclaration::new(account(payer), 1000, 0, 5000)),
+        [(root, Authority::Signer)],
+        BTreeMap::from([(alice, ALICE_NONCE), (payer, PAYER_NONCE)]),
+        Some(FeeDeclaration::new(payer, 1000, 0, 5000)),
         Vec::new(),
     )
 }
 
-#[test]
-fn a_file_collects_one_signature_per_signer_until_none_is_missing() {
-    let (alice, payer) = (key(1), key(2));
-    let message = message(&alice, &payer, 4);
-    let mut file = TxFile::new(&message, "increment".into());
-    assert_eq!(file.version, VERSION);
-    assert_eq!(file.message().unwrap(), message);
+fn signer(secret: &PublicAccountSecret, nonce: Nonce) -> Signer {
+    Signer::new(secret, nonce, KeyType::Schnorr, KeyType::Schnorr)
+}
 
-    file.sign(&message, &payer);
-    let verified = file.verified(&message).unwrap();
-    assert_eq!(missing(&message, &verified), [account(&alice)]);
-    let error = file.transaction().unwrap_err();
-    assert!(
-        error.contains(&format!("not signed by {}", account(&alice))),
-        "{error}"
+/// `message` with witnesses for both signers.
+fn signed(alice: &PublicAccountSecret, payer: &PublicAccountSecret, message: &Message) -> TxFile {
+    let mut file = TxFile::new(message, "increment".into());
+    let set = WitnessSet::sign(
+        message,
+        &[signer(payer, PAYER_NONCE), signer(alice, ALICE_NONCE)],
     );
+    file.set_witnesses(message, &set);
+    file
+}
 
-    file.sign(&message, &alice);
-    let verified = file.verified(&message).unwrap();
-    assert!(missing(&message, &verified).is_empty());
-    let tx = file.transaction().unwrap();
-    assert_eq!(tx.message(), &message);
-    assert!(tx.witness_set().is_valid_for(&message));
+fn save_and_load(file: &TxFile) -> Result<TxFile, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let path = dir.path().join("tx.json");
+    let path = path.to_str().ok_or("the temporary path isn't UTF-8")?;
+    file.save(path)?;
+    TxFile::load(path)
 }
 
 #[test]
-fn a_file_round_trips_through_json() {
-    let (alice, payer) = (key(1), key(2));
+fn a_file_without_witnesses_is_no_transaction() {
+    let (alice, payer) = (secret(1), secret(2));
     let message = message(&alice, &payer, 4);
-    let mut file = TxFile::new(&message, "increment".into());
-    file.sign(&message, &payer);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tx.json");
-    let path = path.to_str().unwrap();
-    file.save(path).unwrap();
-    assert_eq!(TxFile::load(path).unwrap(), file);
+    let file = TxFile::new(&message, "increment".into());
+    assert_eq!(file.version, VERSION);
+    assert_eq!(file.message().unwrap(), message);
+    let entries = file.entries(&message).unwrap();
+    assert_eq!(missing(&message, &entries).len(), 2);
+    let error = file.transaction().unwrap_err();
+    assert!(error.contains("no witness for"), "{error}");
+}
+
+#[test]
+fn a_file_signed_by_every_signer_is_the_transaction_lez_authenticates() {
+    let (alice, payer) = (secret(1), secret(2));
+    let message = message(&alice, &payer, 4);
+    let file = save_and_load(&signed(&alice, &payer, &message)).unwrap();
+    let entries = file.entries(&message).unwrap();
+    assert!(missing(&message, &entries).is_empty());
+
+    let tx = file.transaction().unwrap();
+    assert_eq!(tx.message(), &message);
+    // Each entry signs the message with every signer's next key, under its current key.
+    let next_keys: Vec<_> = entries.values().map(|entry| entry.next).collect();
+    let signed_bytes = message.message_with_keys(&next_keys);
+    for (account, entry) in &entries {
+        let (secret, nonce) = if *account == public_account_id(&alice) {
+            (&alice, ALICE_NONCE)
+        } else {
+            (&payer, PAYER_NONCE)
+        };
+        let current = key_state(secret, KeyType::Schnorr, nonce);
+        assert_eq!(
+            authenticate(&current, &signed_bytes, &entry.auth_data, &entry.next),
+            Ok(entry.next),
+            "{account}"
+        );
+    }
 }
 
 #[test]
 fn another_version_is_refused() {
-    let (alice, payer) = (key(1), key(2));
+    let (alice, payer) = (secret(1), secret(2));
     let mut file = TxFile::new(&message(&alice, &payer, 4), String::new());
-    file.version = 1;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tx.json");
-    let path = path.to_str().unwrap();
-    file.save(path).unwrap();
-    let error = TxFile::load(path).unwrap_err();
-    assert!(error.contains("format version 1"), "{error}");
+    file.version = 2;
+    let error = save_and_load(&file).unwrap_err();
+    assert!(error.contains("format version 2"), "{error}");
 }
 
 #[test]
-fn a_signature_over_another_message_is_refused() {
-    let (alice, payer) = (key(1), key(2));
-    let signed = message(&alice, &payer, 4);
-    let mut file = TxFile::new(&signed, String::new());
-    file.sign(&signed, &payer);
-    // The message swapped under the signature: another amount.
-    let swapped = message(&alice, &payer, 5);
-    file.message = TxFile::new(&swapped, String::new()).message;
-    let error = file.verified(&swapped).unwrap_err();
-    assert!(error.contains("doesn't verify"), "{error}");
-    assert!(file.transaction().is_err());
-}
-
-#[test]
-fn a_signature_by_a_non_signer_is_refused() {
-    let (alice, payer, mallory) = (key(1), key(2), key(3));
+fn a_witness_of_a_non_signer_is_refused() {
+    let (alice, payer) = (secret(1), secret(2));
     let message = message(&alice, &payer, 4);
-    let mut file = TxFile::new(&message, String::new());
-    file.sign(&message, &mallory);
-    let error = file.verified(&message).unwrap_err();
+    let mut file = signed(&alice, &payer, &message);
+    file.witnesses[0].account = public_account_id(&secret(3)).to_string();
+    let error = file.entries(&message).unwrap_err();
     assert!(error.contains("isn't a signer"), "{error}");
 }
 
 #[test]
-fn a_second_signature_by_one_signer_is_refused() {
-    let (alice, payer) = (key(1), key(2));
+fn a_repeated_or_reordered_witness_is_refused() {
+    let (alice, payer) = (secret(1), secret(2));
     let message = message(&alice, &payer, 4);
-    let mut file = TxFile::new(&message, String::new());
-    file.sign(&message, &payer);
-    file.sign(&message, &payer);
-    let error = file.verified(&message).unwrap_err();
-    assert!(error.contains("signed twice"), "{error}");
+    let mut file = signed(&alice, &payer, &message);
+    file.witnesses.reverse();
+    let error = file.entries(&message).unwrap_err();
+    assert!(error.contains("out of order or repeated"), "{error}");
+
+    let first: Witness = file.witnesses[1].clone();
+    file.witnesses = vec![first.clone(), first];
+    let error = file.entries(&message).unwrap_err();
+    assert!(error.contains("out of order or repeated"), "{error}");
 }
 
 #[test]
-fn a_witness_claiming_another_key_is_refused() {
-    let (alice, payer) = (key(1), key(2));
+fn a_malformed_next_key_is_refused() {
+    let (alice, payer) = (secret(1), secret(2));
     let message = message(&alice, &payer, 4);
-    let mut file = TxFile::new(&message, String::new());
-    file.sign(&message, &payer);
-    // The payer's signature, presented as alice's.
-    let Witness { signature, .. } = file.witnesses[0].clone();
-    file.witnesses[0] = Witness {
-        public_key: PublicKey::new_from_private_key(&alice).to_string(),
-        signature,
-    };
-    let error = file.verified(&message).unwrap_err();
-    assert!(error.contains("doesn't verify"), "{error}");
+    let mut file = signed(&alice, &payer, &message);
+    file.witnesses[0].next = "00".into();
+    let error = file.entries(&message).unwrap_err();
+    assert!(error.contains("next key"), "{error}");
 }
 
 #[test]
 fn a_message_that_is_not_canonically_encoded_is_refused() {
-    let (alice, payer) = (key(1), key(2));
+    let (alice, payer) = (secret(1), secret(2));
     let mut file = TxFile::new(&message(&alice, &payer, 4), String::new());
     file.message.push_str("00");
     assert!(file.message().is_err());
+}
+
+#[test]
+fn a_malformed_signature_is_no_transaction() {
+    let (alice, payer) = (secret(1), secret(2));
+    let message = message(&alice, &payer, 4);
+    let mut file = signed(&alice, &payer, &message);
+    file.witnesses[0].auth_data = "00".into();
+    let error = file.transaction().unwrap_err();
+    assert!(error.contains("not a valid transaction"), "{error}");
 }

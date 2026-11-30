@@ -154,8 +154,9 @@ step pending "$WALLET_BIN" pending list
 POSITIONS="$(sed -n 's/^Message \([0-9][0-9]*\):.*/\1/p' "$LOG_DIR/pending.log")"
 [ "$(echo "$POSITIONS" | grep -c .)" -eq 4 ] \
     || fail "expected 4 pending credits, 2 sealed and 2 recoverable (see $LOG_DIR/pending.log)"
+# The wallet's --fee-payer names the payer with its privacy: a private one here.
 for position in $POSITIONS; do
-    step "receive-$position" "$WALLET_BIN" pending receive --position "$position" --fee-payer "${COLLECTOR#Private/}"
+    step "receive-$position" "$WALLET_BIN" pending receive --position "$position" --fee-payer "$COLLECTOR"
 done
 step balance "$WALLET_BIN" account get --account-id employee
 grep -q '^Balance 700,' "$LOG_DIR/balance.log" || fail "employee: expected a balance of 700 (see $LOG_DIR/balance.log)"

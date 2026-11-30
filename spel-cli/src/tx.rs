@@ -12,7 +12,7 @@ use std::process;
 use common::transaction::LeeTransaction;
 use common::HashType;
 use lee::AccountId;
-use lee_core::execution_state::BoundaryStep;
+use lee_core::execution_state::{Authority, BoundaryStep};
 use lee_core::RootCall;
 use serde_json::{json, Value};
 use spel_framework_core::decode::decode_message;
@@ -103,18 +103,18 @@ fn root_json(root: &RootCall, idls: &Idls, names: &Names<'_>) -> Value {
 /// What a transaction is, from its contents: everything `spel tx` shows but where it landed.
 #[must_use]
 pub fn describe(tx: &LeeTransaction, idls: &Idls, names: &Names<'_>) -> Value {
-    let actors_json = |actors: &std::collections::BTreeSet<lee_core::account::Actor>,
-                       authorized: &std::collections::BTreeSet<AccountId>| {
+    // A signature authorizes only the actors the context marks `Signer`.
+    let actors_json = |actors: &std::collections::BTreeMap<lee_core::account::Actor, Authority>| {
         actors
             .iter()
-            .map(|actor| {
+            .map(|(actor, authority)| {
                 account_with(
                     actor.account_id,
                     names,
                     json!({
                         "program": actor.program_account_id.to_string(),
                         "program_name": names.program_name(actor.program_account_id),
-                        "authorized": authorized.contains(&actor.account_id),
+                        "authorized": *authority == Authority::Signer,
                     }),
                 )
             })
@@ -132,7 +132,7 @@ pub fn describe(tx: &LeeTransaction, idls: &Idls, names: &Names<'_>) -> Value {
     match tx {
         LeeTransaction::Public(tx) => {
             let message = &tx.message;
-            let fee = message.execution.fee.as_ref().map(|fee| {
+            let fee = message.fee.as_ref().map(|fee| {
                 account_with(
                     fee.payer,
                     names,
@@ -146,7 +146,7 @@ pub fn describe(tx: &LeeTransaction, idls: &Idls, names: &Names<'_>) -> Value {
             json!({
                 "kind": "public",
                 "root": root_json(&message.execution.root, idls, names),
-                "actors": actors_json(&message.public_context.actors, &message.public_context.authorized_accounts),
+                "actors": actors_json(&message.public_context.actors),
                 "signers": signers_json(&message.nonces),
                 "fee": fee,
                 "private": Value::Null,
@@ -165,15 +165,27 @@ pub fn describe(tx: &LeeTransaction, idls: &Idls, names: &Names<'_>) -> Value {
                     )
                 })
                 .count();
-            let fee = execution.fee.as_ref().map(|fee| {
-                json!({
+            // Paid inside the proof, or by a public payer's declaration.
+            let fee = match (&execution.proven_fee, &message.fee) {
+                (Some(fee), _) => Some(json!({
                     "refund_to": fee.refund_to.map(|id| account_json(id, names)),
-                })
-            });
+                    "tip": fee.tip.to_string(),
+                })),
+                (None, Some(fee)) => Some(account_with(
+                    fee.payer,
+                    names,
+                    json!({
+                        "max_fee": fee.max_fee.to_string(),
+                        "gas_limit": fee.gas_limit.to_string(),
+                        "tip": fee.tip.to_string(),
+                    }),
+                )),
+                (None, None) => None,
+            };
             json!({
                 "kind": "private",
                 "root": execution.public_root.as_ref().map(|root| root_json(root, idls, names)),
-                "actors": actors_json(&message.public_context.actors, &message.public_context.authorized_accounts),
+                "actors": actors_json(&message.public_context.actors),
                 "signers": signers_json(&message.nonces),
                 "fee": fee,
                 "private": {
@@ -417,20 +429,23 @@ mod tests {
         let mut message_bytes = vec![0];
         message_bytes.extend(2u64.to_le_bytes());
         let message = Message {
-            public_context: PublicExecutionContext::new([Actor::new(ALICE, COUNTER)], [ALICE]),
+            public_context: PublicExecutionContext::new(
+                [(Actor::new(ALICE, COUNTER), Authority::Signer)],
+                [ALICE],
+            ),
             execution: PublicExecution {
                 root: RootCall {
                     to: Actor::new(ALICE, COUNTER),
                     message: message_bytes,
                 },
-                fee: Some(FeeDeclaration {
-                    payer: BOB,
-                    gas_limit: 100,
-                    tip: 1,
-                    max_fee: 500,
-                }),
             },
             nonces: [(ALICE, Nonce(3))].into(),
+            fee: Some(FeeDeclaration {
+                payer: BOB,
+                gas_limit: 100,
+                tip: 1,
+                max_fee: 500,
+            }),
             admission_evidence: Vec::new(),
         };
         LeeTransaction::Public(PublicTransaction::new(

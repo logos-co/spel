@@ -143,6 +143,14 @@ pub fn parse_send_args(args: &[String]) -> Result<SendFlags, String> {
         }
     }
     flags.root = root.ok_or("missing --root <ACCOUNT>[@<PROGRAM>]")?;
+    if !flags.co_signers.is_empty() {
+        return Err(
+            "--co-signer: signing in several wallets is being ported to LEZ v0.4's key rotation, \
+             where every signer signs the others' next keys. --export works when this wallet \
+             holds every signer"
+                .into(),
+        );
+    }
     if !flags.co_signers.is_empty() && flags.export.is_none() {
         return Err(
             "--co-signer signs in another wallet: pass --export <FILE> to write the \
@@ -972,7 +980,7 @@ pub async fn send_command(
                 .map(|p| p.account)
                 .collect::<BTreeSet<_>>();
             for signer in &public_signers {
-                if wallet.get_account_public_signing_key(*signer).is_none() {
+                if wallet.get_account_initial_key(*signer).is_none() {
                     fail(format!(
                         "--signer {}: this wallet doesn't hold its signing key",
                         names.account_name(*signer)
@@ -992,7 +1000,7 @@ pub async fn send_command(
                         .managed_private_account(payer)
                         .is_some_and(|m| matches!(m.kind, lee_core::PrivateAccountKind::Regular))
                 } else {
-                    wallet.get_account_public_signing_key(payer).is_some()
+                    wallet.get_account_initial_key(payer).is_some()
                 };
                 if !held {
                     fail(format!(
@@ -1169,7 +1177,7 @@ async fn send_export(
         },
         Err(crate::exchange::BuildError::Failed(e)) => fail(e),
     };
-    if let Some(fee) = &built.message.execution.fee {
+    if let Some(fee) = &built.message.fee {
         eprintln!(
             "Fee: at most {} from {} ({} cycles measured, gas limit {})",
             fee.max_fee,
@@ -1179,7 +1187,9 @@ async fn send_export(
         );
     }
     let file = crate::exchange::TxFile::new(&built.message, guardrail(prepared, flags, &names));
-    crate::exchange::export(wallet, file, path, &names).unwrap_or_else(|e| fail(e));
+    crate::exchange::export(wallet, file, path, &names)
+        .await
+        .unwrap_or_else(|e| fail(e));
 }
 
 /// A privacy-preserving transaction: proved with the programs it runs, with private actors

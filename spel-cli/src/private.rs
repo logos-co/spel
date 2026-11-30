@@ -23,6 +23,7 @@ use lee_core::execution_state::ExecutionError;
 use lee_core::native_token::NATIVE_TOKEN_PROGRAM_ID;
 use lee_core::program::{PdaSeed, ProgramHeader, ProgramId, PROGRAM_LOADER_ACCOUNT_ID};
 use lee_core::{NullifierPublicKey, PrivateAccountKind};
+use program_loader_core::LoaderActorState as _;
 use wallet::account::{AccountIdWithPrivacy, Label};
 use wallet::cli::{account::AccountSubcommand, execute_subcommand, Command};
 use wallet::program_facades::program_loader::ProgramLoader;
@@ -703,7 +704,7 @@ mod tests {
 
     mod landing {
         use super::*;
-        use common::block::BlockBody;
+        use common::block::{BlockBody, TransactionReceipt};
         use common::transaction::LeeTransaction;
         use lee::public_transaction::{Message, PublicExecution, WitnessSet};
         use lee::PublicTransaction;
@@ -721,9 +722,9 @@ mod tests {
                         to: Actor::new(account, AccountId::new([9; 32])),
                         message: Vec::new(),
                     },
-                    fee: None,
                 },
                 nonces: [(account, Nonce(nonce))].into(),
+                fee: None,
                 admission_evidence: Vec::new(),
             };
             LeeTransaction::Public(PublicTransaction::new(
@@ -737,7 +738,13 @@ mod tests {
             let (applied, reverted, elsewhere) = (tx(0), tx(1), tx(2));
             let body = BlockBody {
                 transactions: vec![applied.clone(), reverted.clone()],
-                reverted: vec![1],
+                receipts: vec![
+                    TransactionReceipt::EXEMPT,
+                    TransactionReceipt {
+                        success: false,
+                        ..TransactionReceipt::EXEMPT
+                    },
+                ],
             };
             assert!(!reverted_in(&body, applied.hash()));
             assert!(reverted_in(&body, reverted.hash()));

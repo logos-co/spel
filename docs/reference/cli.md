@@ -559,7 +559,7 @@ spel init <PROJECT> [--lez-tag <TAG> | --lez-rev <REV>] [--spel-tag <TAG> | --sp
 | option | meaning |
 | --- | --- |
 | `<PROJECT>` | the directory to create; its name (`my-counter`) gives the crate names (`my_counter_core`, …) |
-| `--lez-tag` / `--lez-rev` | the LEZ version the crates depend on; default: the tag this spel links (`v0.4.0-rc3`) |
+| `--lez-tag` / `--lez-rev` | the LEZ version the crates depend on; default: the tag this spel links (`v0.4.0-rc6`) |
 | `--spel-tag` / `--spel-rev` | the spel version of `spel-attrs`; default: the commit this spel was built from |
 | `--spel-git <URL>` | the spel repository; default: logos-co/spel |
 | `--spel-path <DIR>` | a local spel checkout instead of git |
