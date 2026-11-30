@@ -9,6 +9,8 @@
 #   - inference: the treasury's balance is reached only in simulation, and `send` adds it;
 #   - a sealed credit (`--seal keys:FILE`) to a private account of another wallet, refused
 #     without it, with the `--seal` named;
+#   - a public `--fee-payer` declaring a private call's fee, refused until it signs for an actor of
+#     the call (`--signer ACCOUNT@PROGRAM`);
 #   - loading the program from the chain, for a call made outside the project (no local binary);
 # Then a public seat (boss) pays from a public treasury, a public PDA (`spel pda`) that a transfer
 # by its bare id can't fund, only one by program and seed (`--to pda:SEED`). Its payment is a
@@ -91,13 +93,29 @@ grep -q "reached in simulation, private PDA" "$LOG_DIR/pay.log" \
     || fail "pay: the treasury wasn't inferred as a private PDA (see $LOG_DIR/pay.log)"
 paid_is seat 300
 
+# A public payer declares the fee outside the proof, under the signature that authorizes its actor
+# in the call: refused without one, before sending.
+pay_public_payer() {
+    local want="$1" name="$2"; shift 2
+    send "$want" "$name" --fee-payer "$FEE_PAYER" send --root seat --signer seat "$@" \
+        --seal "keys:$KEYS" -- pay --employee "keys:$KEYS" --amount 100
+}
+pay_public_payer 1 pay-public-payer-unsigned
+grep -q "authorizes one of its actors" "$LOG_DIR/pay-public-payer-unsigned.log" \
+    || fail "pay-public-payer-unsigned: wrong reason (see $LOG_DIR/pay-public-payer-unsigned.log)"
+paid_is seat 300
+pay_public_payer 0 pay-public-payer --signer "$FEE_PAYER@native"
+grep -q "declares the fee" "$LOG_DIR/pay-public-payer.log" \
+    || fail "pay-public-payer: the payer wasn't public (see $LOG_DIR/pay-public-payer.log)"
+paid_is seat 400
+
 # Outside the project there is no spel.toml and no local binary: the program comes from the chain.
 cd "$WORK_DIR"
 send 0 pay-from-chain --program "$ADDRESS" --idl "$PROJECT_DIR/$PROGRAM-idl.json" \
     send --root seat --signer seat --seal "keys:$KEYS" -- pay --employee "keys:$KEYS" --amount 200
 grep -q "from the chain" "$LOG_DIR/pay-from-chain.log" \
     || fail "pay-from-chain: the program wasn't loaded from the chain (see $LOG_DIR/pay-from-chain.log)"
-paid_is seat 500 --program "$ADDRESS" --idl "$PROJECT_DIR/$PROGRAM-idl.json"
+paid_is seat 600 --program "$ADDRESS" --idl "$PROJECT_DIR/$PROGRAM-idl.json"
 cd "$PROJECT_DIR"
 
 # ─── Wallet A: a public seat, credits with a recovery binding ─────────────
@@ -152,14 +170,14 @@ step fund-collector "$SPEL_BIN" transfer --from "$FEE_PAYER_B" --to collector --
 step pending "$WALLET_BIN" pending list
 # One line per credit: `Message <position>: to … from …`.
 POSITIONS="$(sed -n 's/^Message \([0-9][0-9]*\):.*/\1/p' "$LOG_DIR/pending.log")"
-[ "$(echo "$POSITIONS" | grep -c .)" -eq 4 ] \
-    || fail "expected 4 pending credits, 2 sealed and 2 recoverable (see $LOG_DIR/pending.log)"
+[ "$(echo "$POSITIONS" | grep -c .)" -eq 5 ] \
+    || fail "expected 5 pending credits, 3 sealed and 2 recoverable (see $LOG_DIR/pending.log)"
 # The wallet's --fee-payer names the payer with its privacy: a private one here.
 for position in $POSITIONS; do
     step "receive-$position" "$WALLET_BIN" pending receive --position "$position" --fee-payer "$COLLECTOR"
 done
 step balance "$WALLET_BIN" account get --account-id employee
-grep -q '^Balance 700,' "$LOG_DIR/balance.log" || fail "employee: expected a balance of 700 (see $LOG_DIR/balance.log)"
-log "  employee: balance 700"
+grep -q '^Balance 800,' "$LOG_DIR/balance.log" || fail "employee: expected a balance of 800 (see $LOG_DIR/balance.log)"
+log "  employee: balance 800"
 
 log "🎉 Payroll e2e passed. Logs: $LOG_DIR"

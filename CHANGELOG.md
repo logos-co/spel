@@ -27,6 +27,10 @@
   (it used to stop the send with exit `2`), a fee payer signs for the fee alone (`send` used to
   refuse a payer with an unsigned actor in the call), and the commands `send` prints declare
   each authorized actor as `--signer ACCOUNT@PROGRAM`.
+- **A public `--fee-payer` for a private call** declares the fee outside the proof. Its
+  signature is the one that authorizes its actor in the call, so it must be a `--signer` there;
+  `send` refuses it otherwise. That authority isn't scoped to the fee: the call's programs can
+  act for the actor (for `PAYER@native`, spend the payer's balance).
 
 - **`spel upgrade`** uploads new code for a deployed program and keeps its address and state
   (LEZ's `UpdateHeader`); `--immutable` locks it. **`spel finalize`** makes a program immutable
@@ -70,8 +74,8 @@
   private is planned, shown (guardrail and dry run, `recover_bound`) and paid as the public
   transaction the wallet sends: a public `--fee-payer` pays, a private one is refused. It used to
   plan a private call, ignore the private payer, and charge the first signer.
-- **`--fee-payer`** is checked before sending: the wallet must hold its key, and its privacy must
-  match the call's (a private call pays from an owned private account). A private call with no
+- **`--fee-payer`** is checked before sending: the wallet must hold its key, and a public call's
+  payer must be public. A private call with no
   payer the wallet can find fails with a hint to pass `--signer` or `--fee-payer`.
 - **`keys:FILE` in account fields:** `send … -- pay --employee keys:emp1.keys` fills in the id
   derived from the keys (also in `Vec<account_id>` elements). The credit still needs `--seal`.

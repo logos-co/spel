@@ -147,8 +147,8 @@ spel --program token send --root alice --signer alice --actor bob@token -- trans
   `keys:FILE`, which only fills in the derived id. A public recipient isn't sealed: declare it
   with `--actor ACCOUNT@PROGRAM`. The recipient collects a sealed or recovered credit with
   `wallet pending receive`.
-- **Fees:** paid in the proof by a private account: a private signer, `--fee-payer`, or one the
-  wallet picks.
+- **Fees:** paid in the proof by a private account (a private signer, `--fee-payer`, or one the
+  wallet picks), or declared by a public `--fee-payer` that signs for one of the call's actors.
 
 The sender of a message that reaches public execution appears as a fresh blinded alias.
 

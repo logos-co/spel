@@ -15,7 +15,7 @@ Global options are read anywhere before a `--`; after it nothing is. Put `--` be
 | --- | --- |
 | `-i, --idl <FILE>` | IDL v2 file (overrides spel.toml) |
 | `-p, --program <NAME\|ADDRESS>` | spel.toml program (also loads its IDL) or a program address |
-| `--fee-payer <ACCOUNT>` | pays fees (`send`, `deploy`, `upgrade`, `finalize`); may be outside the access list; the wallet must hold its key; a private call's payer is an owned private account. `deploy`/`upgrade`/`finalize`: an id (base58/hex), not a label |
+| `--fee-payer <ACCOUNT>` | pays fees (`send`, `deploy`, `upgrade`, `finalize`); may be outside the access list; the wallet must hold its key; a private call's payer is an owned private account, or a public one that is a `--signer` of an actor in the call. `deploy`/`upgrade`/`finalize`: an id (base58/hex), not a label |
 | `-t, --type <TYPE>` | `inspect`: decode as this type |
 | `-d, --data <HEX>` | `inspect`: decode offline |
 | `--format <F>` | `program-id`: `text\|hex\|json`; `program-info`, `tx`: `text\|json` |

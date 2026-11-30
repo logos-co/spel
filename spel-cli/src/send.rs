@@ -37,7 +37,7 @@ use spel_framework_core::decode::decode_state;
 use spel_framework_core::idl::{to_kebab, IdlMessage, IdlType, SpelIdl};
 use wallet::account::{AccountIdWithPrivacy, Label};
 use wallet::config::WalletConfigOverrides;
-use wallet::{AccountIdentity, AccountMention, ExecutionFailureKind, WalletCore};
+use wallet::{AccountIdentity, AccountMention, ExecutionFailureKind, FeeParams, WalletCore};
 
 /// The wallet over the sequencer's RPC client.
 pub type Wallet = WalletCore<sequencer_service_rpc::SequencerClient>;
@@ -507,6 +507,9 @@ struct Prepared {
     /// The signers whose keys are in other wallets.
     co_signers: Vec<AccountId>,
     fee_payer: Option<AccountId>,
+    /// A private call's `fee_payer` is public: it declares the fee in the message and signs,
+    /// rather than paying in the proof.
+    payer_declares: bool,
     /// Sent as a privacy-preserving transaction: an actor is private, a credit is sealed, or a
     /// credit's recovery binding isn't on chain yet.
     private: bool,
@@ -658,16 +661,13 @@ fn prepare(
             return Err(crate::private::public_destination(raw));
         }
     }
-    // A public transaction's fee is paid by a public account, a private one's (in the proof) by a
-    // private account of this wallet.
+    // A public transaction's fee is paid by a public account. A private one's is paid in the
+    // proof by a private account of this wallet, or declared by a public account that signs.
     let fee_payer = fee_payer
         .map(|raw| match (names.account_with_privacy(raw)?, private) {
-            (AccountIdWithPrivacy::Public(id), false)
-            | (AccountIdWithPrivacy::Private(id), true) => Ok(id),
-            (AccountIdWithPrivacy::Public(_), true) => Err(format!(
-                "--fee-payer {raw}: a private call's fee is paid in the proof, from a private \
-                 account of this wallet; name one"
-            )),
+            (AccountIdWithPrivacy::Public(id), _) | (AccountIdWithPrivacy::Private(id), true) => {
+                Ok((raw, id))
+            },
             (AccountIdWithPrivacy::Private(_), false) if !flags.recovers.is_empty() => {
                 Err(format!(
                     "--fee-payer {raw}: every --recover destination's recovery binding is already \
@@ -680,6 +680,13 @@ fn prepare(
             )),
         })
         .transpose()?;
+    let payer_declares = private
+        && fee_payer.is_some_and(|(raw, _)| {
+            matches!(
+                names.account_with_privacy(raw),
+                Ok(AccountIdWithPrivacy::Public(_))
+            )
+        });
 
     // A private call's undeclared actors come from simulation, not from the message's fields: a
     // field may name a private account no one in this transaction can witness.
@@ -711,6 +718,22 @@ fn prepare(
         // A private PDA's keys never authorize it.
         planned.authorizes &= !planned.pda;
     }
+    // A proof's public payer signs only through an actor of the call it authorizes.
+    if let Some((raw, payer)) = fee_payer.filter(|_| payer_declares) {
+        if !list
+            .iter()
+            .any(|p| p.account == payer && p.signs && p.authorized())
+        {
+            return Err(format!(
+                "--fee-payer {raw}: a public account pays a private call's fee by declaring it, \
+                 under a signature that authorizes one of its actors in the call; authorize one \
+                 (--signer {raw}, or --signer {raw}@<PROGRAM>), or name a private account of \
+                 this wallet. The authority isn't scoped to the fee: the programs the call runs \
+                 can act for that actor (authorizing {raw}@native lets them spend its balance)"
+            ));
+        }
+    }
+    let fee_payer = fee_payer.map(|(_, id)| id);
     Ok(Prepared {
         message_name: message.name.clone(),
         tag: message.tag,
@@ -719,6 +742,7 @@ fn prepare(
         signers,
         co_signers,
         fee_payer,
+        payer_declares,
         private,
         bound_recovers,
         keyed,
@@ -854,7 +878,15 @@ fn guardrail(prepared: &Prepared, flags: &SendFlags, names: &Names<'_>) -> Strin
         }
     }
     if let Some(payer) = prepared.fee_payer {
-        out.push(format!("Fee payer: {}", names.account_name(payer)));
+        out.push(format!(
+            "Fee payer: {}{}",
+            names.account_name(payer),
+            if prepared.payer_declares {
+                " (public: declares the fee and signs, outside the proof)"
+            } else {
+                ""
+            }
+        ));
     } else if prepared.private && !prepared.list.iter().any(|p| p.private && p.authorized()) {
         // With no authorized private account, the wallet picks the payer among its own.
         out.push(
@@ -1015,7 +1047,8 @@ pub async fn send_command(
                 .fee_payer
                 .filter(|payer| !prepared.co_signers.contains(payer))
             {
-                let held = if prepared.private {
+                let in_proof = prepared.private && !prepared.payer_declares;
+                let held = if in_proof {
                     wallet
                         .storage()
                         .key_chain()
@@ -1028,7 +1061,7 @@ pub async fn send_command(
                     fail(format!(
                         "--fee-payer {}: this wallet doesn't hold its {}",
                         names.account_name(payer),
-                        if prepared.private {
+                        if in_proof {
                             "keys (a private fee payer is an owned account, not a PDA)"
                         } else {
                             "signing key"
@@ -1252,6 +1285,17 @@ async fn send_private(
                 .unwrap_or_else(|e| fail(e)),
         );
     }
+    // A public payer declares the fee: the wallet takes it from its fee parameters, not as the
+    // in-proof payer.
+    let in_proof_payer = if prepared.payer_declares {
+        wallet.set_fee_params(FeeParams {
+            payer: prepared.fee_payer.map(AccountIdWithPrivacy::Public),
+            ..FeeParams::default()
+        });
+        None
+    } else {
+        prepared.fee_payer
+    };
     let mut inferred = 0;
     let hash = loop {
         let names = Names {
@@ -1287,7 +1331,7 @@ async fn send_private(
                     &loader.catalog,
                     None,
                     delivery,
-                    prepared.fee_payer,
+                    in_proof_payer,
                     |_| Ok(()),
                 )
                 .await
@@ -2107,6 +2151,7 @@ mod tests {
             signers: vec![id(1)],
             co_signers: Vec::new(),
             fee_payer: None,
+            payer_declares: false,
             private: true,
             bound_recovers: Vec::new(),
             keyed,
@@ -2278,11 +2323,35 @@ mod tests {
                 hex(9),
                 hex(2)
             );
-            let error = prepared(&private_call, Some(&hex(4)))
-                .err()
-                .expect("refused");
-            assert!(error.contains("a private call's fee is paid in the proof"));
-            assert!(prepared(&private_call, Some(&format!("Private/{}", hex(4)))).is_ok());
+            let p = prepared(&private_call, Some(&format!("Private/{}", hex(4)))).unwrap();
+            assert_eq!(p.fee_payer, Some(id(4)));
+            assert!(!p.payer_declares);
+        }
+
+        #[test]
+        fn a_public_fee_payer_of_a_private_call_signs_for_one_of_its_actors() {
+            let call = |signer: &str| {
+                format!(
+                    "--root Private/{}@{}{signer} -- transfer --to {} --amount 1",
+                    hex(1),
+                    hex(9),
+                    hex(2)
+                )
+            };
+            // Without an authorized actor, the wallet has no signature to declare the fee under.
+            let error = prepared(&call(""), Some(&hex(4))).err().expect("refused");
+            assert!(error.contains("authorizes one of its actors"), "{error}");
+            assert!(error.contains(&format!("--signer {}@<PROGRAM>", hex(4))));
+
+            let p = prepared(
+                &call(&format!(" --signer {}@{}", hex(4), hex(9))),
+                Some(&hex(4)),
+            )
+            .unwrap();
+            assert!(p.private && p.payer_declares);
+            assert_eq!(p.fee_payer, Some(id(4)));
+            let payer = p.list.iter().find(|a| a.account == id(4)).unwrap();
+            assert!(payer.signs && payer.authorized() && !payer.private);
         }
 
         #[test]

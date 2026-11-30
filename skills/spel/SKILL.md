@@ -59,7 +59,8 @@ The old `#[lez_program]` guest framework and instruction calls are retired. Clie
   use `--seal DEST` (from private execution) / `--recover DEST` (from public execution) for a
   private recipient, one per recipient. A public recipient isn't sealed: declare it,
   `--actor bob@token`. A private call's fee comes from a private `--signer`, `--fee-payer`, or
-  an owned private account the wallet picks. `keys:FILE` in an account field fills in the derived id
+  an owned private account the wallet picks; a public `--fee-payer` must also be a `--signer` of
+  an actor in the call, which the call's programs can then act for (`PAYER@native`: its balance). `keys:FILE` in an account field fills in the derived id
   only; it doesn't seal.
 - **Check the exit code.** `send`'s exit code: `0` changed, `2` nothing changed (refused in
   simulation, so not sent, with the reason printed; stopped before sending; reverted on

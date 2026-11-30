@@ -28,7 +28,7 @@ for the `--` instead of taking the field as the option.
 | --- | --- |
 | `-i, --idl <FILE>` | the IDL (v2). Overrides a `spel.toml` IDL. |
 | `-p, --program <NAME\|ADDRESS>` | a `spel.toml` program name (also loads its IDL), or a program address in base58 or hex |
-| `--fee-payer <ACCOUNT>` | the account that pays the fee (`send`, `deploy`, `upgrade`, `finalize`); for a private call, an owned private account. The loader commands take an id, not a label |
+| `--fee-payer <ACCOUNT>` | the account that pays the fee (`send`, `deploy`, `upgrade`, `finalize`); for a private call, an owned private account, or a public one that signs for an actor in the call. The loader commands take an id, not a label |
 | `--binary <FILE>` | a program's binary (the R0BF `.bin`), repeatable. A private call uses each one whose ImageID matches a program it runs, instead of loading that program from the chain. `deploy` and `upgrade` take one, which overrides the `spel.toml` `binary`; `program-info --verify` uses the first |
 | `-t, --type <TYPE>` | `inspect`: decode as this IDL type instead of the state type |
 | `-d, --data <HEX>` | `inspect`: decode these bytes offline instead of fetching |
@@ -190,9 +190,14 @@ A signer whose key the wallet doesn't hold is refused before anything is sent.
 the fee: its actors in the call stay unauthorized unless it's also a `--signer`. The wallet must
 hold its key, which `send` checks before sending. A public call's payer is a public account,
 which co-signs; without `--fee-payer` the wallet picks a funded signer. A private call's fee is
-paid in the proof by an owned private account (not a PDA);
-without `--fee-payer` the wallet picks an authorized private account (a private `--signer`), or
-failing that one of its own that can pay, and the guardrail says so. If none can, `send` fails
+paid in the proof by an owned private account (not a PDA), or declared outside the proof by a
+public `--fee-payer`. A public payer's signature is the one that authorizes its actor in the
+call, so it must be a `--signer` there (`--signer ACCOUNT@PROGRAM` authorizes one actor); `send`
+refuses it otherwise. That authority isn't scoped to the fee: the programs the call runs can act
+for the actor, so authorizing `PAYER@native` lets them spend the payer's balance. Authorize an
+actor the call is meant to act for, or pay from a private account. Without `--fee-payer` the
+wallet picks an authorized private account (a private `--signer`), or failing that one of its
+own that can pay, and the guardrail says so. If none can, `send` fails
 and suggests `--signer` or `--fee-payer`.
 
 ### Signing in several wallets
