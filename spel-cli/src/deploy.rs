@@ -136,6 +136,11 @@ fn new_segments(wallet: &mut Wallet, n: usize) -> Vec<AccountId> {
 /// in the same wallet that pays for every segment and header transaction.
 pub async fn deploy_command(binary: &Path, fee_payer: Option<&str>, immutable: bool) -> AccountId {
     let (bytes, n_segments) = read_binary(binary);
+    // What the header should say once deployed. A file that isn't a program binary is left to
+    // the loader to refuse.
+    let expected = Program::new(bytes.clone().into())
+        .ok()
+        .map(|program| program.id());
     let payer = payer("deploy", fee_payer);
 
     // The wallet prints progress (whole transactions, storage paths) on stdout.
@@ -161,11 +166,46 @@ pub async fn deploy_command(binary: &Path, fee_payer: Option<&str>, immutable: b
         .deploy(header, &segments, bytes, immutable, Some(payer))
         .await
         .unwrap_or_else(|e| fail(format!("Deploy failed: {e:?}")));
+    // The loader waits for each transaction's inclusion, not that it applied: a header
+    // transaction that landed reverted leaves no program at the address. Check before reporting
+    // success (and before spel.toml records it).
+    let deployed = program_header(&wallet_core, address).await.ok();
+    if let Some(refusal) = deployed_refusal(address, deployed.as_ref(), expected, immutable) {
+        fail(refusal);
+    }
 
     drop(quiet);
     eprintln!("✅ Program deployed at {address}.");
     println!("{address}");
     address
+}
+
+/// Why `address` doesn't hold the program just deployed, if it doesn't: no header (the header
+/// transaction didn't apply), or a header with another ImageID or mutability.
+fn deployed_refusal(
+    address: AccountId,
+    header: Option<&ProgramHeader>,
+    expected: Option<ProgramId>,
+    immutable: bool,
+) -> Option<String> {
+    let Some(header) = header else {
+        return Some(format!(
+            "the deploy's transactions were included, but {address} holds no program header: the \
+             header transaction didn't apply (reverted?). Nothing was deployed; deploy again"
+        ));
+    };
+    if expected.is_some_and(|image| image != header.image_id) {
+        return Some(format!(
+            "{address} holds ImageID {}, not the deployed binary's",
+            image_hex(&header.image_id)
+        ));
+    }
+    (header.immutable != immutable).then(|| {
+        format!(
+            "{address}'s header says immutable = {}, not what was deployed",
+            header.immutable
+        )
+    })
 }
 
 fn plural(n: usize) -> &'static str {
@@ -428,6 +468,25 @@ mod tests {
             refusal.contains("only the wallet that deployed it"),
             "{refusal}"
         );
+    }
+
+    #[test]
+    fn a_deploy_is_checked_against_the_header_it_left() {
+        assert_eq!(
+            deployed_refusal(PROGRAM, Some(&header(false)), Some([1; 8]), false),
+            None
+        );
+        // Not a program binary locally: only the header's presence and mutability count.
+        assert_eq!(
+            deployed_refusal(PROGRAM, Some(&header(false)), None, false),
+            None
+        );
+        let refusal = deployed_refusal(PROGRAM, None, Some([1; 8]), false).unwrap();
+        assert!(refusal.contains("holds no program header"), "{refusal}");
+        let refusal = deployed_refusal(PROGRAM, Some(&header(false)), Some([2; 8]), false).unwrap();
+        assert!(refusal.contains("not the deployed binary's"), "{refusal}");
+        let refusal = deployed_refusal(PROGRAM, Some(&header(false)), Some([1; 8]), true).unwrap();
+        assert!(refusal.contains("immutable"), "{refusal}");
     }
 
     #[test]

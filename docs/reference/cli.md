@@ -647,6 +647,10 @@ address (the header account) on stdout; progress goes to stderr, so
 label), since the new accounts hold nothing.
 `--immutable` marks the program as one that can't be upgraded later.
 
+Once its transactions are included, `deploy` reads the header back: if it isn't there (the
+header transaction reverted) or doesn't hold the binary's ImageID and the asked-for mutability,
+`deploy` fails with exit `1` and records nothing.
+
 Each deploy produces a new address, which `deploy` records in `spel.toml`: in the entry whose
 `binary` is the file it deployed (the default binary's entry, or the one whose `binary` names
 the `BINARY` given). It replaces that entry's `address`, or the scaffold's commented

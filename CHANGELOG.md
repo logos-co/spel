@@ -104,6 +104,9 @@
 - `u16` message fields, and `Vec`s of `u16` or signed integers, couldn't be encoded (a "type
   mismatch"); they now are. A bad element in a `Vec<u8>` or `Vec<u32>` value is an error naming
   it: in a `Vec<u32>` it used to be skipped, encoding a shorter list than was given.
+- `spel deploy` reads the program header back before reporting success. It waited only for its
+  transactions' inclusion, so a header transaction that landed reverted still printed the
+  address and wrote it to spel.toml, an address with no program behind it.
 - `send --export` with a `--fee-payer` whose account was also an actor of the call (a field's,
   say) exported a transaction that authorized that actor, while the guardrail and the file's
   summary showed it unsigned; the direct path's wallet refuses this. `send` now refuses such a
