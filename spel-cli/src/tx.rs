@@ -1,7 +1,8 @@
 //! `spel tx HASH`: look up a transaction and say what it did.
 //!
-//! The sequencer returns an included transaction and its block (`getTransaction`); the block says
-//! whether it reverted (charged its fee, nothing else applied). A public transaction shows its
+//! The sequencer returns an included transaction and its block (`getTransaction`); the block's
+//! receipt for it says whether it reverted (charged its fee, nothing else applied) and what fee it
+//! was charged. A public transaction shows its
 //! whole message: the root call, decoded through the root program's IDL, the actors, signers and
 //! fee. A privacy-preserving one shows what its proof makes public: the public root call, if it
 //! starts with one, the public actors and signers, and how many private actions, sealed messages,
@@ -9,6 +10,7 @@
 
 use std::process;
 
+use common::block::TransactionReceipt;
 use common::transaction::LeeTransaction;
 use common::HashType;
 use lee::AccountId;
@@ -26,7 +28,8 @@ pub const USAGE: &str = "Usage: spel tx <HASH> [--wait] [--format text|json]";
 
 pub const HELP: &str = "\
 Look up a transaction by its hash (what `spel send` prints) and show what
-it did: its block, whether it applied or reverted, and its message. A
+it did: its block, whether it applied or reverted, the fee it was
+charged, and its message. A
 public transaction's root call is decoded through the IDL of the
 spel.toml program it calls (or --idl); a private one shows what its proof
 makes public.
@@ -299,6 +302,9 @@ pub fn to_text(view: &Value) -> String {
     } else {
         lines.push("fee       none (fee-exempt)".to_owned());
     }
+    if let Some(charged) = view.pointer("/charged/text").and_then(Value::as_str) {
+        lines.push(format!("charged   {charged}"));
+    }
     let private = &view["private"];
     if private.is_object() {
         lines.push(format!(
@@ -309,9 +315,29 @@ pub fn to_text(view: &Value) -> String {
     lines.join("\n")
 }
 
-/// [`describe`]'s value with where the transaction landed.
+/// [`describe`]'s value with where the transaction landed, and its receipt there: whether it
+/// applied and what it was charged (`charged`; the total is the base fee and the tip).
 #[must_use]
-pub fn landed(view: Value, hash: &str, block: u64, reverted: bool, bedrock: &str) -> Value {
+pub fn landed(
+    view: Value,
+    hash: &str,
+    block: u64,
+    receipt: Option<&TransactionReceipt>,
+    bedrock: &str,
+) -> Value {
+    let reverted = receipt.is_some_and(|receipt| !receipt.success);
+    let charged = receipt.map(|receipt| {
+        let fee = &receipt.fee;
+        json!({
+            "total": fee.fee_base.saturating_add(fee.tip).to_string(),
+            "fee_base": fee.fee_base.to_string(),
+            "tip": fee.tip.to_string(),
+            "gas_exec": fee.gas_exec.to_string(),
+            "gas_stor": fee.gas_stor.to_string(),
+            "refund": fee.refund.to_string(),
+            "text": crate::private::charged(fee),
+        })
+    });
     with(
         view,
         json!({
@@ -319,6 +345,7 @@ pub fn landed(view: Value, hash: &str, block: u64, reverted: bool, bedrock: &str
             "block": block,
             "status": if reverted { "reverted" } else { "applied" },
             "bedrock": bedrock,
+            "charged": charged,
         }),
     )
 }
@@ -376,7 +403,8 @@ pub async fn tx_command(
         .await
         .unwrap_or_else(|e| fail(format!("reading block {block_id}: {e:#}")))
         .unwrap_or_else(|| fail(format!("block {block_id} not found")));
-    let reverted = crate::private::reverted_in(&block.body, hash);
+    let receipt = crate::private::receipt_in(&block.body, hash);
+    let reverted = receipt.is_some_and(|receipt| !receipt.success);
 
     let names = Names {
         wallet: Some(&wallet),
@@ -386,7 +414,7 @@ pub async fn tx_command(
         describe(&tx, idls, &names),
         &hash.to_string(),
         block_id,
-        reverted,
+        receipt.as_ref(),
         &format!("{:?}", block.bedrock_status),
     );
     if json {
@@ -516,13 +544,25 @@ mod tests {
             by_program: vec![(COUNTER, counter_idl("counter"))],
             explicit: None,
         };
+        let receipt = TransactionReceipt {
+            success: false,
+            fee: common::block::FeeReceipt {
+                gas_exec: 90,
+                gas_stor: 5,
+                fee_base: 400,
+                tip: 1,
+                refund: 99,
+            },
+        };
         let view = landed(
             describe(&increment(), &idls, &names()),
             &"ab".repeat(32),
             42,
-            true,
+            Some(&receipt),
             "Pending",
         );
+        assert_eq!(view["charged"]["total"], "401");
+        assert_eq!(view["charged"]["refund"], "99");
         let text = to_text(&view);
         assert!(text.contains("reverted in block 42"), "{text}");
         assert!(text.contains("kind      public"), "{text}");
@@ -535,6 +575,23 @@ mod tests {
             text.contains("at most 500 (gas limit 100, tip 1)"),
             "{text}"
         );
+        assert!(
+            text.contains(
+                "charged   401 (base 400 + tip 1; gas 90 execution + 5 storage), 99 refunded"
+            ),
+            "{text}"
+        );
+
+        // Without a receipt (a block's trailing transactions), it applied and nothing is shown.
+        let view = landed(
+            describe(&increment(), &idls, &names()),
+            "",
+            42,
+            None,
+            "Pending",
+        );
+        assert_eq!(view["status"], "applied");
+        assert!(!to_text(&view).contains("charged"));
     }
 
     #[test]

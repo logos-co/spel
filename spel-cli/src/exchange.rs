@@ -653,11 +653,13 @@ pub async fn submit_command(args: &[String], wallet: &mut Wallet) {
         });
     eprintln!("Submitted {hash}, waiting for a block...");
     // A public transaction: nothing for the wallet's private accounts to catch up with.
-    let (block, reverted) = crate::private::landed(wallet, hash)
+    let landed = crate::private::landed(wallet, hash)
         .await
         .unwrap_or_else(|e| fail(e));
+    let block = landed.block;
     println!("{hash}");
-    if reverted {
+    landed.report_fee();
+    if landed.reverted() {
         eprintln!(
             "⚠️  Included in block {block}, but it reverted: its fee was charged and nothing else \
              applied."

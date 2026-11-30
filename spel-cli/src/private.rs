@@ -13,6 +13,7 @@
 
 use std::path::Path;
 
+use common::block::{FeeReceipt, TransactionReceipt};
 use lee::{
     privacy_preserving_transaction::circuit::{Dependency, ProgramCatalog, ProgramKind},
     program::Program,
@@ -358,12 +359,50 @@ pub async fn sync(wallet: &mut Wallet, rescan: bool) -> Result<(), String> {
         .map_err(|e| format!("saving the wallet: {e:#}"))
 }
 
-/// Waits for `hash`'s block. Returns the block and whether the transaction reverted there
-/// (included and charged, with no other effect).
+/// Where a transaction landed: its block, and its receipt there (whether it applied, and the fee
+/// it was charged). A reverted one was included and charged, with no other effect.
+#[derive(Debug, Clone, Copy)]
+pub struct Landed {
+    pub block: u64,
+    pub receipt: Option<TransactionReceipt>,
+}
+
+impl Landed {
+    #[must_use]
+    pub fn reverted(&self) -> bool {
+        self.receipt.is_some_and(|receipt| !receipt.success)
+    }
+
+    /// Says on stderr what the transaction was charged, if its block has its receipt.
+    pub fn report_fee(&self) {
+        if let Some(receipt) = &self.receipt {
+            eprintln!("Fee charged: {}", charged(&receipt.fee));
+        }
+    }
+}
+
+/// A fee receipt in words: the total charged (base fee and tip), its gas, and the refund.
+#[must_use]
+pub fn charged(fee: &FeeReceipt) -> String {
+    if *fee == TransactionReceipt::EXEMPT.fee {
+        return "none (fee-exempt)".to_owned();
+    }
+    format!(
+        "{} (base {} + tip {}; gas {} execution + {} storage), {} refunded",
+        fee.fee_base.saturating_add(fee.tip),
+        fee.fee_base,
+        fee.tip,
+        fee.gas_exec,
+        fee.gas_stor,
+        fee.refund
+    )
+}
+
+/// Waits for `hash`'s block, and finds the transaction's receipt there.
 ///
 /// # Errors
 /// If the transaction isn't included or the block can't be read.
-pub async fn landed(wallet: &Wallet, hash: common::HashType) -> Result<(u64, bool), String> {
+pub async fn landed(wallet: &Wallet, hash: common::HashType) -> Result<Landed, String> {
     let (_, block_id) = {
         let _quiet = StdoutToStderr::new();
         wallet
@@ -376,22 +415,28 @@ pub async fn landed(wallet: &Wallet, hash: common::HashType) -> Result<(u64, boo
         .await
         .map_err(|e| format!("reading block {block_id}: {e:#}"))?
         .ok_or_else(|| format!("block {block_id} not found"))?;
-    Ok((block_id, reverted_in(&block.body, hash)))
+    Ok(Landed {
+        block: block_id,
+        receipt: receipt_in(&block.body, hash),
+    })
 }
 
-/// Whether the transaction `hash` reverted in a block with this body.
+/// The receipt of the transaction `hash` in a block with this body: none if it isn't there, or is
+/// one of the block's trailing fee and clock transactions.
 #[must_use]
-pub fn reverted_in(body: &common::block::BlockBody, hash: common::HashType) -> bool {
+pub fn receipt_in(
+    body: &common::block::BlockBody,
+    hash: common::HashType,
+) -> Option<TransactionReceipt> {
     body.transactions
         .iter()
         .position(|tx| tx.hash() == hash)
-        .is_some_and(|position| body.is_reverted(position))
+        .and_then(|position| body.receipts.get(position).copied())
 }
 
 /// Where a transaction landed, and whether the wallet's private accounts caught up with it.
 pub struct Settled {
-    pub block: u64,
-    pub reverted: bool,
+    pub landed: Landed,
     /// The sync after it succeeded. If not, the transaction still landed (and the caller still
     /// reports it), but the wallet's decrypted private states may predate it.
     pub synced: bool,
@@ -403,7 +448,8 @@ pub struct Settled {
 /// # Errors
 /// If the transaction isn't included or the block can't be read.
 pub async fn settle(wallet: &mut Wallet, hash: common::HashType) -> Result<Settled, String> {
-    let (block, reverted) = landed(wallet, hash).await?;
+    let landed = landed(wallet, hash).await?;
+    let block = landed.block;
     let synced = match sync(wallet, false).await {
         Ok(()) => true,
         Err(e) => {
@@ -414,11 +460,7 @@ pub async fn settle(wallet: &mut Wallet, hash: common::HashType) -> Result<Settl
             false
         },
     };
-    Ok(Settled {
-        block,
-        reverted,
-        synced,
-    })
+    Ok(Settled { landed, synced })
 }
 
 /// An actor's state: a private account's from the wallet's decrypted copy, a public one's from the
@@ -704,7 +746,7 @@ mod tests {
 
     mod landing {
         use super::*;
-        use common::block::{BlockBody, TransactionReceipt};
+        use common::block::BlockBody;
         use common::transaction::LeeTransaction;
         use lee::public_transaction::{Message, PublicExecution, WitnessSet};
         use lee::PublicTransaction;
@@ -734,22 +776,56 @@ mod tests {
         }
 
         #[test]
-        fn a_transaction_reverted_by_its_position_in_the_block() {
-            let (applied, reverted, elsewhere) = (tx(0), tx(1), tx(2));
-            let body = BlockBody {
-                transactions: vec![applied.clone(), reverted.clone()],
-                receipts: vec![
-                    TransactionReceipt::EXEMPT,
-                    TransactionReceipt {
-                        success: false,
-                        ..TransactionReceipt::EXEMPT
-                    },
-                ],
+        fn a_transactions_receipt_is_found_by_its_position_in_the_block() {
+            let (applied, reverted, trailing, elsewhere) = (tx(0), tx(1), tx(2), tx(3));
+            let charged = TransactionReceipt {
+                success: false,
+                fee: FeeReceipt {
+                    gas_exec: 500,
+                    gas_stor: 20,
+                    fee_base: 1200,
+                    tip: 34,
+                    refund: 66,
+                },
             };
-            assert!(!reverted_in(&body, applied.hash()));
-            assert!(reverted_in(&body, reverted.hash()));
-            // Not in the block: not reverted there.
-            assert!(!reverted_in(&body, elsewhere.hash()));
+            // The trailing fee and clock transactions have no receipt.
+            let body = BlockBody {
+                transactions: vec![applied.clone(), reverted.clone(), trailing.clone()],
+                receipts: vec![TransactionReceipt::EXEMPT, charged],
+            };
+            let landed = |hash| Landed {
+                block: 1,
+                receipt: receipt_in(&body, hash),
+            };
+            assert_eq!(
+                landed(applied.hash()).receipt,
+                Some(TransactionReceipt::EXEMPT)
+            );
+            assert!(!landed(applied.hash()).reverted());
+            assert_eq!(landed(reverted.hash()).receipt, Some(charged));
+            assert!(landed(reverted.hash()).reverted());
+            assert_eq!(landed(trailing.hash()).receipt, None);
+            // Not in the block: no receipt there, and not reverted.
+            assert!(!landed(elsewhere.hash()).reverted());
+        }
+
+        #[test]
+        fn a_fee_receipt_in_words() {
+            assert_eq!(
+                charged(&TransactionReceipt::EXEMPT.fee),
+                "none (fee-exempt)"
+            );
+            let fee = FeeReceipt {
+                gas_exec: 500,
+                gas_stor: 20,
+                fee_base: 1200,
+                tip: 34,
+                refund: 66,
+            };
+            assert_eq!(
+                charged(&fee),
+                "1234 (base 1200 + tip 34; gas 500 execution + 20 storage), 66 refunded"
+            );
         }
     }
 }

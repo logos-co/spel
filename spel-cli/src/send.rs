@@ -1165,11 +1165,13 @@ async fn send_public(
     };
     // A public transaction can land reverted too: it passed simulation, but the state it ran on
     // changed before its block. Its fee is charged, nothing else applies.
-    let (block, reverted) = crate::private::landed(wallet, hash)
+    let landed = crate::private::landed(wallet, hash)
         .await
         .unwrap_or_else(|e| fail(e));
+    let block = landed.block;
     println!("{hash}");
-    if reverted {
+    landed.report_fee();
+    if landed.reverted() {
         eprintln!(
             "⚠️  Included in block {block}, but it reverted: its fee was charged and nothing else \
              applied."
@@ -1415,14 +1417,12 @@ async fn send_private(
         );
     }
     eprintln!("Submitted {hash}, waiting for a block...");
-    let crate::private::Settled {
-        block,
-        reverted,
-        synced,
-    } = crate::private::settle(wallet, hash)
+    let crate::private::Settled { landed, synced } = crate::private::settle(wallet, hash)
         .await
         .unwrap_or_else(|e| fail(e));
+    let block = landed.block;
     println!("{hash}");
+    landed.report_fee();
 
     let names = Names {
         wallet: Some(&*wallet),
@@ -1434,7 +1434,7 @@ async fn send_private(
             explicit_command(&prepared.list, flags, &names, false)
         );
     }
-    if reverted {
+    if landed.reverted() {
         eprintln!(
             "⚠️  Included in block {block}, but it reverted: its fee was charged and nothing else \
              applied."

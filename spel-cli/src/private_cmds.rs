@@ -324,13 +324,13 @@ pub async fn transfer_command(
             .0
     };
     eprintln!("Submitted {hash}, waiting for a block...");
-    let private::Settled {
-        block, reverted, ..
-    } = private::settle(&mut wallet, hash)
+    let private::Settled { landed, .. } = private::settle(&mut wallet, hash)
         .await
         .unwrap_or_else(|e| fail(e));
+    let block = landed.block;
     println!("{hash}");
-    if reverted {
+    landed.report_fee();
+    if landed.reverted() {
         eprintln!("⚠️  Included in block {block}, but it reverted: its fee was charged.");
         process::exit(crate::send::EXIT_NO_CHANGE);
     }

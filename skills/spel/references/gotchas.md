@@ -19,7 +19,8 @@ changed: run `wallet account sync-private`, then `spel inspect`.
 
 ### Look a transaction up with `spel tx`
 
-`spel tx <HASH>` says applied (`0`) or reverted (`2`) and decodes the root call. Right after
+`spel tx <HASH>` says applied (`0`) or reverted (`2`), what fee it was charged (`charged`, from
+the block's receipt; a reverted one pays too), and decodes the root call. Right after
 submitting it may not be in a block yet: that's exit `1` unless `--wait`.
 
 ### Why was it refused?

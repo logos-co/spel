@@ -165,7 +165,7 @@ Defaults: LEZ `v0.4.0-rc6`, spel-attrs at this spel's commit.
 ### tx
 
 ```bash
-spel tx <HASH> [--wait] [--format json]   # block, applied/reverted (exit 0/2; 1 not found), decoded call
+spel tx <HASH> [--wait] [--format json]   # block, applied/reverted (exit 0/2; 1 not found), fee charged, decoded call
 ```
 
 Not in a block yet: exit `1`, unless `--wait`. The root call is decoded with the spel.toml IDL

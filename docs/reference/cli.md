@@ -368,6 +368,7 @@ program:
 
 ```text
 Submitted af5b…, waiting for a block...
+Fee charged: 1840 (base 1840 + tip 0; gas 230 execution + 0 storage), 260 refunded
 Included in block 356. Changed:
   (alice (J3q2…), token)
     before: {"Holding":{"balance":"1000","definition_id":"2hiv…"}}
@@ -383,8 +384,10 @@ Included in block 356. Changed:
 | `2` | nothing changed: refused in simulation (not sent; the reason is printed), reverted after inclusion (the fee is charged; a call that passed simulation can still revert when the state it ran on changed before its block), or it was included and changed no declared actor (a no-op, like a second `initialize-holding`) |
 | `1` | not sent or not included: bad arguments, unknown message or field, unresolvable account or program, a signer without a key in the wallet, an IDL that doesn't match the root's program, a wallet error, or a timeout |
 
-stdout carries only the transaction hash (or the `--dry-run=json` plan); the guardrail, progress
-and diff go to stderr. [`spel tx
+`Fee charged` is the block's receipt for the transaction: the base fee and tip it paid, the gas
+they were charged for, and what came back from the reserve its declared maximum held. `submit`
+and `transfer` print it too. stdout carries only the transaction hash (or the `--dry-run=json`
+plan); the guardrail, progress, fee and diff go to stderr. [`spel tx
 HASH`](#tx) looks the transaction up later.
 
 ### Dry run
@@ -458,10 +461,14 @@ actors
 signers
           alice (J3q2…) (nonce 4)
 fee       paid by alice (J3q2…), at most 2100 (gas limit 300, tip 0)
+charged   1840 (base 1840 + tip 0; gas 230 execution + 0 storage), 260 refunded
 ```
 
 - **Status:** `applied`, or `reverted`: included and charged its fee, with nothing else applied.
   The Bedrock status is the block's settlement on the base layer.
+- **Charged** is the block's receipt for it: the fee it paid (base fee and tip), the execution
+  and storage gas that was charged (a proof's verification is execution gas), and the refund. A
+  reverted transaction is charged too. `fee` is what the transaction declared.
 - **The call** is decoded through the IDL of the `spel.toml` program it calls, else `--idl`
   (not used when the call is to another `spel.toml` program than the IDL names, as in
   [`send`](#send)); without one the message is shown as hex.
@@ -476,8 +483,9 @@ fee       paid by alice (J3q2…), at most 2100 (gas limit 300, tip 0)
 `private`), `root` (`account`, `label`, `program`, `program_name`, `message_hex`, and `message`:
 `name`, `fields` and `idl`, or `error`, or `null`), `actors` (`account`, `label`, `program`,
 `program_name`, `authorized`), `signers` (with `nonce`), `fee` (`account`, `label`, `max_fee`,
-`gas_limit`, `tip`; for a private transaction only `refund_to`; `null` when fee-exempt), and
-`private` (`actions`, `sealed_messages`, `recovery_bindings`, `boundary_crossings`, or `null`).
+`gas_limit`, `tip`; for a private transaction only `refund_to`; `null` when fee-exempt),
+`charged` (`total`, `fee_base`, `tip`, `gas_exec`, `gas_stor`, `refund`, as decimal strings, and
+`text`; `null` when the block has no receipt for it), and `private` (`actions`, `sealed_messages`, `recovery_bindings`, `boundary_crossings`, or `null`).
 
 | exit | meaning |
 | --- | --- |

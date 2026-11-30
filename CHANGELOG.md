@@ -31,6 +31,9 @@
   signature is the one that authorizes its actor in the call, so it must be a `--signer` there;
   `send` refuses it otherwise. That authority isn't scoped to the fee: the call's programs can
   act for the actor (for `PAYER@native`, spend the payer's balance).
+- **The fee a transaction was charged**, from its block's receipt: `send`, `submit` and
+  `transfer` print it once the transaction lands (`Fee charged: …`), and `spel tx` shows it
+  (`charged`: base fee, tip, execution and storage gas, refund).
 
 - **`spel upgrade`** uploads new code for a deployed program and keeps its address and state
   (LEZ's `UpdateHeader`); `--immutable` locks it. **`spel finalize`** makes a program immutable

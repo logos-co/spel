@@ -61,7 +61,7 @@ spel --program token send --root bob --signer bob --actor usdc -- burn --amount 
 ```
 
 Each `send` prints the access list and what each signature authorizes, then the actors that
-changed, and prints the transaction hash on stdout (`spel tx <hash>` shows it again). Check
+changed and the fee it was charged, and prints the transaction hash on stdout (`spel tx <hash>` shows it again). Check
 the exit code: `0` changed, `2` refused (with the reason), reverted or a no-op, `1` error.
 
 ## 5. Read

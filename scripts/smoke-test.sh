@@ -91,13 +91,18 @@ PUBLIC_TX="$(tx_hash public-increment)"
 tx_is "$PUBLIC_TX" "tx['status'] == 'applied' and tx['kind'] == 'public' \
     and tx['root']['message']['name'] == 'Increment' and tx['root']['message']['fields']['by'] == '2' \
     and tx['root']['label'] == 'alice' and any(s['label'] == 'alice' for s in tx['signers']) \
-    and tx['fee']['account'] == '$FEE_PAYER'"
+    and tx['fee']['account'] == '$FEE_PAYER' \
+    and int(tx['charged']['total']) > 0 \
+    and int(tx['charged']['total']) + int(tx['charged']['refund']) <= int(tx['fee']['max_fee'])"
 step tx-text "$SPEL_BIN" tx "$PUBLIC_TX"
 grep -q "applied in block" "$LOG_DIR/tx-text.log" || fail "tx: no status line (see $LOG_DIR/tx-text.log)"
+grep -q "^charged   " "$LOG_DIR/tx-text.log" || fail "tx: no charged line (see $LOG_DIR/tx-text.log)"
+grep -q "^Fee charged: " "$LOG_DIR/public-increment.log" \
+    || fail "public-increment: send didn't report its fee (see $LOG_DIR/public-increment.log)"
 PRIVATE_TX="$(tx_hash private-increment)"
 [ -n "$PRIVATE_TX" ] || fail "no hash in $LOG_DIR/private-increment.log"
 tx_is "$PRIVATE_TX" "tx['status'] == 'applied' and tx['kind'] == 'private' \
-    and tx['private']['actions'] >= 1"
+    and tx['private']['actions'] >= 1 and int(tx['charged']['total']) > 0"
 expect_exit tx-unknown 1 "$SPEL_BIN" tx "$(printf '0%.0s' $(seq 64))"
 grep -q "isn't in any block" "$LOG_DIR/tx-unknown.log" \
     || fail "tx-unknown: wrong reason (see $LOG_DIR/tx-unknown.log)"
