@@ -123,7 +123,7 @@ spel [GLOBAL OPTIONS] send --root <ACCOUNT>[@<PROGRAM>] [SEND OPTIONS] [--] <MES
 | --- | --- |
 | `--root <ACCOUNT>[@<PROGRAM>]` | **required.** The actor that receives the message. |
 | `--actor <ACCOUNT>[@<PROGRAM>]` | declare one more actor (repeatable). `PROGRAM` defaults to the root's. |
-| `--signer <ACCOUNT>` | authorize this account (repeatable): a public one signs, a private one uses this wallet's authorization key. The wallet must hold the key. |
+| `--signer <ACCOUNT>[@<PROGRAM>]` | authorize this account's declared actors, or with `@PROGRAM` only that actor, declaring it if needed (repeatable): a public account signs, a private one uses this wallet's authorization key. The wallet must hold the key. |
 | `--co-signer <ACCOUNT>` | a public account that signs in another wallet (repeatable); needs `--export`. See [Signing in several wallets](#signing-in-several-wallets) |
 | `--export <FILE>` | write the public transaction to `FILE`, signed by this wallet's signers, instead of sending it |
 | `--seal <DEST>` | a credit the call sends from private execution, sealed to its private recipient (repeatable; not a public account, which is declared with `--actor`). Makes the call private |
@@ -167,10 +167,11 @@ Declaring an actor that nothing reaches is harmless.
 
 ### Signers
 
-Signers are never inferred. A signature authorizes an **account**, not an actor: every actor
-of a signing account in the access list is authorized, under every program, for every message
-in the transaction. Before sending, `send` prints the access list and what each signature
-authorizes:
+Signers are never inferred. Authority is per **actor**: `--signer ACCOUNT` authorizes that
+account's actors in the access list, under every program, for every message in the
+transaction; `--signer ACCOUNT@PROGRAM` authorizes that one actor. Another actor of a signing
+account isn't authorized (the guardrail marks it `not authorized: its account signs for other
+actors`). Before sending, `send` prints the access list and what each signature authorizes:
 
 ```text
 transfer (tag 2, 49 bytes) to (alice (J3q2…), token)
@@ -186,12 +187,10 @@ A signer whose key the wallet doesn't hold is refused before anything is sent.
 ### Fees
 
 `--fee-payer` names the paying account; it may be outside the access list, and authorizes only
-the fee. The wallet must hold its key, which `send` checks before sending. A public call's
-payer is a public account, which co-signs; without `--fee-payer` the wallet picks a funded
-signer. A public payer's signature authorizes every actor of its account, so a payer whose
-account is in the call (a field's actor, say) must also be a `--signer` or `--co-signer`:
-otherwise `send` refuses it, `--export` included, rather than grant that actor authority the
-guardrail doesn't show. A private call's fee is paid in the proof by an owned private account (not a PDA);
+the fee: its actors in the call stay unauthorized unless it's also a `--signer`. The wallet must
+hold its key, which `send` checks before sending. A public call's payer is a public account,
+which co-signs; without `--fee-payer` the wallet picks a funded signer. A private call's fee is
+paid in the proof by an owned private account (not a PDA);
 without `--fee-payer` the wallet picks an authorized private account (a private `--signer`), or
 failing that one of its own that can pay, and the guardrail says so. If none can, `send` fails
 and suggests `--signer` or `--fee-payer`.
@@ -258,8 +257,9 @@ can't be loaded.
   first with [`pda --register`](#pda).
 
 **Authority comes only from `--signer`**, as in a public call. A private signer authorizes with
-this wallet's authorization key, the private counterpart of a signature, and covers every
-actor of its account. A private account declared with `--root` or `--actor` alone takes part
+this wallet's authorization key, the private counterpart of a signature, and covers its
+account's declared actors (or, with `@PROGRAM`, one of them). A private account declared with
+`--root` or `--actor` alone takes part
 with only its nullifier key: it can be credited, but not debited. A private PDA's keys never
 authorize it, so `--signer` refuses one; only its program's seed grant can.
 
@@ -271,9 +271,8 @@ again, up to 8 times:
 - a private account comes in with only its nullifier key, a public one unsigned, so the program
   can only do what it allows any account (such as crediting it). If it needs more, the next
   simulation refuses the call, and you declare the actor yourself.
-- LEZ gives an account one authority across all its actors. So an actor of an account the call
-  already authorizes (a signer) isn't added: `send` stops, sends nothing, exits `2`, and prints
-  the command that declares it.
+- An actor of an account the call already authorizes (a signer) is added the same way: LEZ
+  scopes authority to the actors that carry it, so the new actor isn't authorized.
 - A ninth undeclared actor stops the send the same way (exit `2`): `send` lists the actors it
   added and the next one, and prints the command that declares them all. That command still
   infers, so a call that reaches more continues from there.

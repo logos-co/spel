@@ -253,9 +253,10 @@ pub struct Built {
     pub cycles: u64,
 }
 
-/// Build the public message of a call signed by `signers` (which must include `payer`), with its
-/// fee measured as the wallet measures its own sends: simulated with every signer authorized,
-/// priced at the base fees the configured headroom of full blocks could reach.
+/// Build the public message of a call signed by `signers` (which must include `payer`), declaring
+/// `actors` with the authority each carries, with its fee measured as the wallet measures
+/// its own sends, priced at the base fees the configured headroom of full blocks could reach. A
+/// payer with no authorized actor signs for the fee alone.
 ///
 /// # Errors
 /// If the sequencer can't be read, a program can't be loaded, or the simulation reverts.
@@ -263,7 +264,7 @@ pub async fn build(
     wallet: &Wallet,
     root: Actor,
     bytes: Vec<u8>,
-    actors: &[Actor],
+    actors: &[(Actor, Authority)],
     signers: &BTreeSet<AccountId>,
     payer: AccountId,
     programs: &mut crate::private::Programs,
@@ -271,7 +272,7 @@ pub async fn build(
 ) -> Result<Built, BuildError> {
     let failed = BuildError::Failed;
     let mut declared: Vec<Actor> = Vec::new();
-    for actor in std::iter::once(&root).chain(actors) {
+    for actor in std::iter::once(&root).chain(actors.iter().map(|(actor, _)| actor)) {
         if !declared.contains(actor) {
             declared.push(*actor);
         }
@@ -337,15 +338,14 @@ pub async fn build(
 
     let config = wallet.config();
     let budget = config.gas_limit.min(fee_core::market::MAX_GAS_EXEC);
-    // A signer's signature authorizes its declared actors.
+    // A signature authorizes only the actors the plan marks.
     let authorities: Vec<(Actor, Authority)> = declared
         .iter()
         .map(|actor| {
-            let authority = if signers.contains(&actor.account_id) {
-                Authority::Signer
-            } else {
-                Authority::None
-            };
+            let authority = actors
+                .iter()
+                .find(|(declared, _)| declared == actor)
+                .map_or(Authority::None, |(_, authority)| *authority);
             (*actor, authority)
         })
         .collect();

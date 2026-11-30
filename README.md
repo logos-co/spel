@@ -133,14 +133,14 @@ spel --program payroll send --root seat --signer seat \
 spel --program token send --root alice --signer alice --actor bob@token -- transfer --to bob --amount 300
 ```
 
-- **Authority:** as in public calls, only `--signer` authorizes. A private signer uses the
-  wallet's authorization key and covers every actor of its account; a private root or `--actor`
+- **Authority:** as in public calls, only `--signer` authorizes, per actor. A private signer
+  uses the wallet's authorization key and covers its account's declared actors; a private root or `--actor`
   alone can be credited, not debited. A private PDA is authorized only by its program's seed
   grant (register it first with `spel pda … --register`).
 - **Access list:** not filled from message fields, which may name accounts no one in the
   transaction can witness. The wallet's simulation names each actor the call reaches; SPEL adds
-  it without authority and simulates again. One on a signer's account stops the send (exit `2`)
-  with the command that declares it.
+  it without authority and simulates again, a signer's account included: authority stays with
+  the actors that carry it.
 - **Recipients:** a private recipient's async messages need its keys. `--seal DEST` for one sent
   from private execution, `--recover DEST` for one sent from public execution; `DEST` is a wallet
   account or `keys:FILE` (`wallet account show-keys` output). An account field may also take

@@ -21,6 +21,13 @@
 
 ### ✨ Features
 
+- **`--signer ACCOUNT@PROGRAM`** authorizes one actor of an account; `--signer ACCOUNT` still
+  authorizes all its declared actors. On LEZ v0.4.0 a signature authorizes only the actors it
+  marks, so an actor reached in simulation joins unauthorized, on a signer's account too
+  (it used to stop the send with exit `2`), a fee payer signs for the fee alone (`send` used to
+  refuse a payer with an unsigned actor in the call), and the commands `send` prints declare
+  each authorized actor as `--signer ACCOUNT@PROGRAM`.
+
 - **`spel upgrade`** uploads new code for a deployed program and keeps its address and state
   (LEZ's `UpdateHeader`); `--immutable` locks it. **`spel finalize`** makes a program immutable
   without changing its code. Both check, before anything is paid, that the program is mutable
@@ -107,10 +114,6 @@
 - `spel deploy` reads the program header back before reporting success. It waited only for its
   transactions' inclusion, so a header transaction that landed reverted still printed the
   address and wrote it to spel.toml, an address with no program behind it.
-- `send --export` with a `--fee-payer` whose account was also an actor of the call (a field's,
-  say) exported a transaction that authorized that actor, while the guardrail and the file's
-  summary showed it unsigned; the direct path's wallet refuses this. `send` now refuses such a
-  payer unless it's a `--signer` or `--co-signer`.
 - `spel program-id` exits `1` when a file can't be read or isn't a program binary (it exited
   `0`). `spel program-info --verify NAME` verifies NAME instead of reading it as the binary.
   A `[program]` spel.toml table is named by its IDL's `name` (it had no name, so `tx` showed a
@@ -131,8 +134,7 @@
   for a list it points to the comma-separated form. A hex value with a non-ASCII character is
   an error instead of a panic. `spel sign` finds the IDL of a program in a `[program]` table,
   not only in `[programs.*]`. `make idl` in a scaffolded project writes to a temporary file
-  first, so a failed generation no longer leaves an empty IDL behind. The `--fee-payer` refusal
-  above names where the unsigned actor came from (`--root`, `--actor`, a field).
+  first, so a failed generation no longer leaves an empty IDL behind.
 - `spel deploy` counts program_loader segments over a packaged binary's user ELF, as the loader
   does, instead of the whole `.bin`, which could ask for one segment too many and fail.
 

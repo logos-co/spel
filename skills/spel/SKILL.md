@@ -46,8 +46,8 @@ The old `#[lez_program]` guest framework and instruction calls are retired. Clie
   the root, each `--actor`, account-typed message fields (on the root's program) and signers.
   Actors reached only through state need `--actor` (a token `burn` needs `--actor <definition>`);
   actors on another program need `--actor ACCOUNT@PROGRAM`.
-- **Signers are never inferred.** One signature authorizes every actor of that account in the
-  transaction, under every program.
+- **Signers are never inferred.** Authority is per actor: `--signer ACCOUNT` authorizes that
+  account's declared actors, under every program; `--signer ACCOUNT@PROGRAM` only that actor.
 - **Private calls** (an actor that is `Private/…`, a private label, `--seal`, or `--recover` to an unbound recipient) need
   no binary: each program it runs is loaded from the chain, or from a `--binary` / spel.toml
   `binary` whose ImageID matches the deployed code. Only `--signer` authorizes, as in
@@ -55,8 +55,7 @@ The old `#[lez_program]` guest framework and instruction calls are retired. Clie
   `--actor` alone can be credited, not debited. A private PDA only by its program's seed grant
   (`--signer` refuses it). A private PDA must be registered first (`spel pda … --owner | --group … --register`).
   Undeclared actors reached by sync messages are inferred from simulation and added without
-  authority; one on a signer's account stops the send (exit 2) with the
-  command that declares it. An async credit's destination isn't inferred: declare `ACCOUNT@native`, or
+  authority, on a signer's account too. An async credit's destination isn't inferred: declare `ACCOUNT@native`, or
   use `--seal DEST` (from private execution) / `--recover DEST` (from public execution) for a
   private recipient, one per recipient. A public recipient isn't sealed: declare it,
   `--actor bob@token`. A private call's fee comes from a private `--signer`, `--fee-payer`, or

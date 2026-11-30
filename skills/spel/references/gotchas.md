@@ -59,11 +59,12 @@ An actor nothing reaches is accepted. When in doubt, declare it.
 
 ## Signers
 
-### A signature authorizes an account, not an actor
+### A signature authorizes actors, not an account
 
-Every actor of a signing account in the access list is authorized, under every program, for
-every message in the transaction. The guardrail `send` prints lists them; read it when an
-account has actors under several programs.
+`--signer ACCOUNT` authorizes that account's actors in the access list, under every program;
+`--signer ACCOUNT@PROGRAM` only that one. Any other actor of the account, including one reached
+in simulation or a fee payer's, takes part unauthorized. The guardrail `send` prints lists what
+each signature authorizes; read it when an account has actors under several programs.
 
 ### Signers are never inferred
 
@@ -72,9 +73,9 @@ authority. `send` refuses a `--signer` whose key the wallet lacks before sending
 
 ### The fee payer can be anyone in the wallet
 
-`--fee-payer` may be outside the access list, but the wallet must hold its key. A public payer
-whose account is also in the call (a field's actor) must be a `--signer`/`--co-signer` too, or
-`send` refuses it: its signature would authorize that actor. A private call's
+`--fee-payer` may be outside the access list, but the wallet must hold its key. Its signature
+covers the fee alone: a payer's actor in the call (a field's, say) stays unauthorized unless it's
+a `--signer` too. A private call's
 payer is an owned private account; without a private `--signer` or `--fee-payer`, the wallet
 picks one of its own. Accounts created by `spel deploy` (headers, segments) are in the wallet
 but hold nothing. `deploy`, `upgrade` and `finalize` read `--fee-payer` as an account id: a

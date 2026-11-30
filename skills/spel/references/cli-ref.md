@@ -61,7 +61,7 @@ spel --program token send --root alice --signer alice --dry-run=json -- transfer
 | --- | --- |
 | `--root A[@P]` | receiving actor (required). Program: `@P`, else `--program` (or the one spel.toml program), else the spel.toml program named like the IDL |
 | `--actor A[@P]` | declare another actor (repeatable); replaces the field default for that account |
-| `--signer A` | authorize an account (repeatable): public signs, private uses the wallet's authorization key; the wallet must hold the key |
+| `--signer A[@P]` | authorize an account's declared actors, or with `@P` that one actor (repeatable): public signs, private uses the wallet's authorization key; the wallet must hold the key |
 | `--co-signer A` | a public signer whose key is in another wallet (repeatable); needs `--export` |
 | `--export FILE` | write the public transaction (fee measured, our signers signed) instead of sending |
 | `--seal D` / `--recover D` | a credit to private recipient `D` (a wallet account or `keys:FILE`), sealed (from private execution) or with a recovery binding (from public execution); makes the call private, except a `--recover` whose recipient is already bound on chain (then, with nothing else private, the call is public and a public account pays its fee; a dry run without a wallet counts it as unbound). A public recipient is refused: declare it, `--actor bob@token` |
@@ -82,8 +82,8 @@ from matching local binaries or the chain; only
 `--signer` authorizes, as in public calls (a private root or `--actor` alone can be credited,
 not debited; a private PDA only through its program's seed grant, so `--signer` refuses it);
 actors reached by sync messages are inferred from simulation and added without authority
-(`+ … reached in simulation`), except on a signer's account, which stops the send (exit 2)
-with the declaring command, as does a ninth one; an async credit's destination isn't inferred (declare
+(`+ … reached in simulation`), a signer's account's too; a ninth one stops the send (exit 2)
+with the declaring command; an async credit's destination isn't inferred (declare
 `ACCOUNT@native`, or `--seal`/`--recover`, one per recipient). `keys:FILE` in an account field
 gives the program the id only; seal it explicitly.
 

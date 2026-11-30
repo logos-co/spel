@@ -6,9 +6,11 @@
 //!
 //! The message is encoded from the IDL. The access list holds the root, each `--actor`, and
 //! (unless `--no-auto-actors`) an actor on the root's program for every account-typed field.
-//! A `--signer` authorizes every actor of its account in the transaction (a public account with
-//! a signature, a private one with this wallet's authorization key); the guardrail printed
-//! before sending lists them. Nothing else authorizes: not `--actor`, not the root.
+//! Authority is per actor: `--signer ACCOUNT` authorizes its account's declared actors (a public
+//! account with a signature, a private one with this wallet's authorization key), and
+//! `--signer ACCOUNT@PROGRAM` that one actor; no other actor, not even another of the same
+//! account. The guardrail printed before sending lists
+//! them. Nothing else authorizes: not `--actor`, not the root.
 //!
 //! The wallet simulates the transaction first and doesn't send one that would be refused, by the
 //! program or by LEZ's rules; `send` prints the reason and exits with [`EXIT_NO_CHANGE`].
@@ -22,7 +24,7 @@
 //! A call that declares a private account, or credits one with `--seal` / `--recover`, is a
 //! privacy-preserving transaction ([`crate::private`]). Its access list isn't filled from the
 //! message's fields: the wallet's simulation names each actor the call reaches that isn't
-//! declared, and `send` adds it and simulates again.
+//! declared, and `send` adds it, without authority, and simulates again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process;
@@ -287,12 +289,13 @@ impl Names<'_> {
 pub struct Planned {
     pub account: AccountId,
     pub program: AccountId,
-    /// Signs: a public `--signer`'s actor.
+    /// Its account signs: a public `--signer`. The signature authorizes only the actors that
+    /// `authorizes`.
     pub signs: bool,
     /// Witnessed through this wallet's keys in a privacy-preserving transaction.
     pub private: bool,
-    /// Taken with its account's authority: a signature (public), or the authorization key
-    /// (private). Only a `--signer` gives it; an actor reached in simulation never has it.
+    /// Authorized: by its account's signature (public) or authorization key (private). Only a
+    /// `--signer`'s declared actors are; an actor reached in simulation never is.
     pub authorizes: bool,
     /// A private PDA. Its keys never authorize it: only its program's seed grant can.
     pub pda: bool,
@@ -300,14 +303,10 @@ pub struct Planned {
 }
 
 impl Planned {
-    /// Whether this transaction authorizes the actor's account: a signature, or a regular
+    /// Whether this transaction authorizes the actor: its account's signature, or a regular
     /// private account's authorization key.
     pub const fn authorized(&self) -> bool {
-        if self.private {
-            self.authorizes && !self.pda
-        } else {
-            self.signs
-        }
+        self.authorizes && !self.pda
     }
 
     /// How the guardrail describes the actor's authority.
@@ -316,8 +315,9 @@ impl Planned {
             (true, true, _, _) => ", private PDA: only its program's seed grant can authorize it",
             (true, false, true, _) => ", private: authorized by this wallet's keys",
             (true, false, false, _) => ", private: not authorized",
-            (false, _, _, true) => ", signs",
-            (false, _, _, false) => "",
+            (false, _, true, _) => ", signs",
+            (false, _, false, true) => ", not authorized: its account signs for other actors",
+            (false, _, false, false) => "",
         }
     }
 }
@@ -326,13 +326,16 @@ impl Planned {
 /// - the root, then each explicit actor;
 /// - unless `auto` is off, an actor on the root's program for each account field, except an
 ///   account that already has an actor in the list;
-/// - an actor on the root's program for each signer whose account has none yet;
-/// - an actor is declared once; it signs when its account is a signer.
+/// - an actor on the root's program for each signer whose account has none yet, and each scoped
+///   signer's actor;
+/// - an actor is declared once. Its account signs when it is a signer, whole or scoped; it is
+///   authorized when its account is a whole signer or it is a scoped signer's actor.
 pub fn plan_access_list(
     root: Actor,
     explicit: &[Actor],
     field_accounts: &[(String, AccountId)],
     signers: &[AccountId],
+    scoped: &[Actor],
     auto: bool,
 ) -> Vec<Planned> {
     let mut list: Vec<Planned> = Vec::new();
@@ -341,12 +344,14 @@ pub fn plan_access_list(
             .iter()
             .any(|p| p.account == account && p.program == program)
         {
+            let authorizes =
+                signers.contains(&account) || scoped.contains(&Actor::new(account, program));
             list.push(Planned {
                 account,
                 program,
-                signs: signers.contains(&account),
+                signs: signers.contains(&account) || scoped.iter().any(|a| a.account_id == account),
                 private: false,
-                authorizes: signers.contains(&account),
+                authorizes,
                 pda: false,
                 reason,
             });
@@ -387,6 +392,14 @@ pub fn plan_access_list(
                 "--signer".into(),
             );
         }
+    }
+    for actor in scoped {
+        add(
+            &mut list,
+            actor.account_id,
+            actor.program_account_id,
+            "--signer".into(),
+        );
     }
     list
 }
@@ -571,14 +584,28 @@ fn prepare(
             Ok(Actor::new(declared(account)?, program))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    // A signer authorizes its account: a public one with a signature, a private one with this
-    // wallet's authorization key. A private PDA has no such key: only its program's seed grant
-    // authorizes it.
-    let mut signers = flags
+    // A signer authorizes its account's declared actors, or with @PROGRAM that one actor: a
+    // public account with a signature, a private one with this wallet's authorization key. A
+    // private PDA has no such key: only its program's seed grant authorizes it.
+    let signer_actors = flags
         .signers
         .iter()
-        .map(|raw| declared(raw))
+        .map(|raw| {
+            let (account, program) = split_actor(raw);
+            let program = program.map(|p| names.program(p)).transpose()?;
+            Ok((declared(account)?, program))
+        })
         .collect::<Result<Vec<_>, String>>()?;
+    let mut signers: Vec<AccountId> = signer_actors.iter().map(|(id, _)| *id).collect();
+    let whole_signers: Vec<AccountId> = signer_actors
+        .iter()
+        .filter(|(_, program)| program.is_none())
+        .map(|(id, _)| *id)
+        .collect();
+    let scoped_signers: Vec<Actor> = signer_actors
+        .iter()
+        .filter_map(|(id, program)| program.map(|program| Actor::new(*id, program)))
+        .collect();
     let co_signers = flags
         .co_signers
         .iter()
@@ -633,7 +660,6 @@ fn prepare(
     }
     // A public transaction's fee is paid by a public account, a private one's (in the proof) by a
     // private account of this wallet.
-    let fee_payer_arg = fee_payer.unwrap_or_default();
     let fee_payer = fee_payer
         .map(|raw| match (names.account_with_privacy(raw)?, private) {
             (AccountIdWithPrivacy::Public(id), false)
@@ -659,39 +685,31 @@ fn prepare(
     // field may name a private account no one in this transaction can witness.
     let mut fields = account_fields(message, &args);
     fields.retain(|(_, account)| !keyed.contains_key(account));
+    let mut whole: Vec<AccountId> = whole_signers;
+    whole.extend(&co_signers);
     let mut list = plan_access_list(
         root,
         &explicit,
         &fields,
-        &signers,
+        &whole,
+        &scoped_signers,
         !flags.no_auto_actors && !private,
     );
+    // Each signing account once, in the order given.
+    let mut unique: Vec<AccountId> = Vec::with_capacity(signers.len());
+    for signer in signers {
+        if !unique.contains(&signer) {
+            unique.push(signer);
+        }
+    }
+    let signers = unique;
     for planned in &mut list {
         planned.private = private_accounts.contains(&planned.account);
         // A private signer authorizes with its key, not a signature.
         planned.signs &= !planned.private;
         planned.pda = planned.private && names.is_private_pda(planned.account);
-    }
-    // A public transaction's payer signs it, and a signature authorizes every actor of its
-    // account. So a payer with an actor here that isn't a signer's would hand that actor
-    // authority the plan doesn't show. The wallet refuses it when sending directly ("a
-    // non-signing account"); an exported transaction would carry it.
-    if let Some(payer) = fee_payer.filter(|_| !private) {
-        let signs = signers.contains(&payer) || co_signers.contains(&payer);
-        if let Some(planned) = list.iter().find(|p| p.account == payer && !signs) {
-            let raw = fee_payer_arg;
-            let from = if planned.reason == "root" {
-                "--root"
-            } else {
-                planned.reason.as_str()
-            };
-            return Err(format!(
-                "--fee-payer {raw}: ({raw}, {}) is an actor of this call, from {from}, and doesn't \
-                 sign. The payer's signature would authorize it too: add --signer {raw}, or pay \
-                 from another account",
-                names.program_name(planned.program)
-            ));
-        }
+        // A private PDA's keys never authorize it.
+        planned.authorizes &= !planned.pda;
     }
     Ok(Prepared {
         message_name: message.name.clone(),
@@ -819,7 +837,11 @@ fn guardrail(prepared: &Prepared, flags: &SendFlags, names: &Names<'_>) -> Strin
                 "signs"
             }
         ));
-        for planned in prepared.list.iter().filter(|p| p.account == *signer) {
+        for planned in prepared
+            .list
+            .iter()
+            .filter(|p| p.account == *signer && p.authorized())
+        {
             let role = if planned.reason == "root" {
                 "root"
             } else {
@@ -1084,7 +1106,7 @@ async fn send_public(
                 AccountIdentity::PublicNoSign(p.account)
             },
             program_account_id: p.program,
-            authorizes: p.signs,
+            authorizes: p.authorizes,
             address_openings: BTreeSet::new(),
         })
         .collect();
@@ -1150,12 +1172,20 @@ async fn send_export(
         .unwrap_or_else(|| fail("--export: no signer to pay the fee; pass --fee-payer"));
     let mut signers = signers;
     signers.insert(payer);
-    let actors: Vec<Actor> = prepared
+    // A signature authorizes only the actors the plan marks.
+    let actors: Vec<(Actor, lee::Authority)> = prepared
         .list
         .iter()
-        .map(|p| Actor::new(p.account, p.program))
+        .map(|p| {
+            let authority = if p.authorized() {
+                lee::Authority::Signer
+            } else {
+                lee::Authority::None
+            };
+            (Actor::new(p.account, p.program), authority)
+        })
         .collect();
-    let Some(&root) = actors.first() else {
+    let Some(&(root, _)) = actors.first() else {
         unreachable!("the access list starts with the root")
     };
     let built = match crate::exchange::build(
@@ -1319,28 +1349,7 @@ async fn send_private(
                 actor_name(&names, account, program)
             ));
         }
-        let reached = match reached_actor(&prepared.list, account, program, &names) {
-            Ok(reached) => reached,
-            Err(holder) => {
-                // Authority is per account: adding the actor would extend it unasked.
-                let mut declared = prepared.list.clone();
-                declared.push(Planned {
-                    program,
-                    reason: "--actor".into(),
-                    ..holder.clone()
-                });
-                eprintln!(
-                    "⚠️  Not sent: the call reaches {}, and this transaction authorizes {} ({}). \
-                     That authority would cover the new actor too, so spel doesn't add it \
-                     unasked. To send it, declare it:\n   {}",
-                    actor_name(&names, account, program),
-                    names.account_name(account),
-                    holder.reason,
-                    explicit_command(&declared, flags, &names, false)
-                );
-                process::exit(EXIT_NO_CHANGE);
-            },
-        };
+        let reached = reached_actor(&prepared.list, account, program, &names);
         eprintln!(
             "  + {:<58} reached in simulation{}",
             actor_name(&names, account, program),
@@ -1422,32 +1431,29 @@ fn mention(wallet: &Wallet, planned: &Planned) -> Result<AccountMention, String>
     })
 }
 
-/// How to add an actor the simulation reached, `(account, program)`, which isn't declared.
-///
-/// LEZ takes an account with one authority for all its actors. So:
-/// - a new account comes in without authority (a regular private account with only its
-///   nullifier key, a public one unsigned);
-/// - an account already in the list without authority, or a private PDA (whose keys never
-///   authorize it), comes in as it is there;
-/// - an account the transaction authorizes (it signs, or is a declared private account) isn't
-///   added: the error is the actor holding that authority.
+/// How to add an actor the simulation reached, `(account, program)`, which isn't declared: always
+/// without authority, since LEZ scopes authority to the actors that carry it.
+/// - a new account comes in as a regular private account with only its nullifier key, or a public
+///   one unsigned;
+/// - an account already in the list comes in as it is there (signing, or witnessed by this
+///   wallet's keys), but the new actor isn't authorized.
 fn reached_actor(
     list: &[Planned],
     account: AccountId,
     program: AccountId,
     names: &Names<'_>,
-) -> Result<Planned, Planned> {
+) -> Planned {
     let reason = "reached in simulation".to_owned();
     match list.iter().find(|p| p.account == account) {
-        Some(holder) if holder.authorized() => Err(holder.clone()),
-        Some(holder) => Ok(Planned {
+        Some(holder) => Planned {
             program,
             reason,
+            authorizes: false,
             ..holder.clone()
-        }),
+        },
         None => {
             let private = names.is_private(account);
-            Ok(Planned {
+            Planned {
                 account,
                 program,
                 signs: false,
@@ -1455,7 +1461,7 @@ fn reached_actor(
                 authorizes: false,
                 pda: private && names.is_private_pda(account),
                 reason,
-            })
+            }
         },
     }
 }
@@ -1465,13 +1471,7 @@ fn reached_actor(
 fn cap_report(list: &[Planned], next: Actor, flags: &SendFlags, names: &Names<'_>) -> String {
     let (account, program) = (next.account_id, next.program_account_id);
     let mut declared = list.to_vec();
-    declared.push(
-        reached_actor(&declared, account, program, names).unwrap_or_else(|holder| Planned {
-            program,
-            reason: "--actor".into(),
-            ..holder
-        }),
-    );
+    declared.push(reached_actor(&declared, account, program, names));
     let added = list
         .iter()
         .filter(|p| p.reason == "reached in simulation")
@@ -1567,13 +1567,17 @@ fn explicit_command(list: &[Planned], flags: &SendFlags, names: &Names<'_>, infe
             words.extend(["--actor".to_owned(), actor(planned)]);
         }
     }
+    // Authority is per actor, so each authorized actor is a scoped --signer: the command
+    // authorizes exactly what this call did, and no actor it reached.
+    for planned in list.iter().filter(|p| p.authorized()) {
+        words.extend(["--signer".to_owned(), actor(planned)]);
+    }
     let repeated = |flag: &str, values: &[String]| {
         values
             .iter()
             .flat_map(|value| [flag.to_owned(), value.clone()])
             .collect::<Vec<_>>()
     };
-    words.extend(repeated("--signer", &flags.signers));
     words.extend(repeated("--seal", &flags.seals));
     words.extend(repeated("--recover", &flags.recovers));
     if let Some(gas_limit) = flags.gas_limit {
@@ -1763,6 +1767,7 @@ mod tests {
             &[],
             &[("to".into(), bob)],
             &[alice],
+            &[],
             true,
         );
         assert_eq!(
@@ -1798,6 +1803,7 @@ mod tests {
             &[Actor::new(bob, token)],
             &[("to".into(), bob)],
             &[],
+            &[],
             true,
         );
         assert_eq!(list.len(), 2);
@@ -1812,6 +1818,7 @@ mod tests {
             &[],
             &[("mint_authority".into(), definition)],
             &[definition],
+            &[],
             true,
         );
         assert_eq!(list.len(), 1);
@@ -1825,6 +1832,7 @@ mod tests {
             &[],
             &[("to".into(), bob)],
             &[carol],
+            &[],
             false,
         );
         let accounts: Vec<_> = list
@@ -1838,17 +1846,40 @@ mod tests {
     }
 
     #[test]
-    fn a_signer_authorizes_every_actor_of_its_account() {
+    fn a_signer_authorizes_every_declared_actor_of_its_account() {
         let (alice, token, amm) = (id(1), id(9), id(8));
         let list = plan_access_list(
             Actor::new(alice, amm),
             &[Actor::new(alice, token)],
             &[],
             &[alice],
+            &[],
             true,
         );
-        assert!(list.iter().all(|p| p.signs));
+        assert!(list.iter().all(|p| p.signs && p.authorized()));
         assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn a_scoped_signer_authorizes_its_actor_alone() {
+        let (alice, token, amm, nft) = (id(1), id(9), id(8), id(7));
+        let list = plan_access_list(
+            Actor::new(alice, amm),
+            &[Actor::new(alice, token)],
+            &[],
+            &[],
+            &[Actor::new(alice, token), Actor::new(alice, nft)],
+            true,
+        );
+        let by_program = |program| list.iter().find(|p| p.program == program).unwrap();
+        // alice signs, for the two actors named, not for the root.
+        assert!(list.iter().all(|p| p.signs));
+        assert!(!by_program(amm).authorized());
+        assert!(by_program(token).authorized());
+        // A scoped signer's actor not otherwise declared is added.
+        assert!(by_program(nft).authorized());
+        assert_eq!(by_program(nft).reason, "--signer");
+        assert_eq!(list.len(), 3);
     }
 
     fn planned(account: AccountId, program: AccountId, reason: &str) -> Planned {
@@ -1874,27 +1905,29 @@ mod tests {
     fn a_reached_actor_of_a_new_account_comes_without_authority() {
         let (alice, bob, payroll, native) = (id(1), id(2), id(9), id(7));
         let list = [planned(alice, payroll, "root")];
-        let reached = reached_actor(&list, bob, native, &no_wallet()).unwrap();
+        let reached = reached_actor(&list, bob, native, &no_wallet());
         assert_eq!((reached.account, reached.program), (bob, native));
         assert!(!reached.authorizes && !reached.signs && !reached.authorized());
         assert_eq!(reached.reason, "reached in simulation");
     }
 
     #[test]
-    fn a_reached_actor_of_a_signer_is_not_added() {
+    fn a_reached_actor_of_a_signer_joins_unauthorized() {
         let (alice, nft, amm) = (id(1), id(9), id(8));
         let root = Planned {
             signs: true,
             authorizes: true,
             ..planned(alice, amm, "root")
         };
-        let holder =
-            reached_actor(std::slice::from_ref(&root), alice, nft, &no_wallet()).unwrap_err();
-        assert_eq!(holder, root);
+        let reached = reached_actor(std::slice::from_ref(&root), alice, nft, &no_wallet());
+        // Its account still signs (for the root), but the signature doesn't reach this actor.
+        assert!(reached.signs && !reached.authorizes && !reached.authorized());
+        assert_eq!(reached.program, nft);
+        assert!(reached.authority().contains("not authorized"));
     }
 
     #[test]
-    fn a_reached_actor_of_a_declared_private_account_is_not_added() {
+    fn a_reached_actor_of_a_declared_private_account_joins_unauthorized() {
         let (seat, payroll, native) = (id(1), id(9), id(7));
         let root = Planned {
             private: true,
@@ -1902,9 +1935,9 @@ mod tests {
             ..planned(seat, payroll, "root")
         };
         assert!(root.authorized());
-        let holder =
-            reached_actor(std::slice::from_ref(&root), seat, native, &no_wallet()).unwrap_err();
-        assert_eq!(holder, root);
+        let reached = reached_actor(std::slice::from_ref(&root), seat, native, &no_wallet());
+        assert!(reached.private && !reached.authorized());
+        assert_eq!(reached.program, native);
     }
 
     #[test]
@@ -1917,7 +1950,7 @@ mod tests {
                 ..planned(bob, token, "reached in simulation")
             },
         ];
-        let reached = reached_actor(&list, bob, native, &no_wallet()).unwrap();
+        let reached = reached_actor(&list, bob, native, &no_wallet());
         assert!(reached.private && !reached.authorizes);
         assert_eq!(reached.program, native);
     }
@@ -1936,10 +1969,11 @@ mod tests {
             "only its program's seed grant authorizes it"
         );
         assert!(pda.authority().contains("seed grant"));
-        // So another of its actors is added, the same way (one authority per account).
+        // Another of its actors joins as a PDA, and unauthorized: a seed authorizes only the
+        // actor it addresses.
         let list = [planned(seat, payroll, "root"), pda];
-        let reached = reached_actor(&list, treasury, native, &no_wallet()).unwrap();
-        assert!(reached.pda && reached.authorizes);
+        let reached = reached_actor(&list, treasury, native, &no_wallet());
+        assert!(reached.pda && !reached.authorized());
     }
 
     #[test]
@@ -1960,6 +1994,13 @@ mod tests {
             ..planned(a, p, "root")
         };
         assert_eq!(signer.authority(), ", signs");
+        let unauthorized = Planned {
+            authorizes: false,
+            ..signer
+        };
+        assert!(unauthorized
+            .authority()
+            .contains("its account signs for other actors"));
         assert_eq!(planned(a, p, "root").authority(), "");
     }
 
@@ -1973,7 +2014,7 @@ mod tests {
             ..planned(alice, payroll, "root")
         }];
         for byte in 0..count {
-            let reached = reached_actor(&list, id(10 + byte), payroll, names).unwrap();
+            let reached = reached_actor(&list, id(10 + byte), payroll, names);
             list.push(reached);
         }
         list
@@ -2002,21 +2043,25 @@ mod tests {
         let command = report.lines().last().unwrap();
         assert_eq!(command.matches("--actor ").count(), MAX_INFERRED + 1);
         assert!(command.contains(&format!("--actor {}@{}", id(30), id(9))));
-        assert!(command.contains("--signer alice"));
+        // The root alone is authorized, so it alone is a signer.
+        assert!(command.contains(&format!("--signer {}@{}", id(1), id(9))));
+        assert_eq!(command.matches("--signer ").count(), 1);
         // Declared actors don't count towards the cap, so the command keeps inferring.
         assert!(!command.contains("--no-auto-actors"));
         assert!(command.ends_with("-- pay-all --period 1"));
     }
 
     #[test]
-    fn past_the_cap_an_actor_of_the_signer_is_declared_under_its_signature() {
+    fn past_the_cap_an_actor_of_the_signer_is_declared_unauthorized() {
         let names = no_wallet();
         let list = inferred(MAX_INFERRED as u8, &names);
-        let (alice, native) = (id(1), id(7));
+        let (alice, payroll, native) = (id(1), id(9), id(7));
         let report = cap_report(&list, Actor::new(alice, native), &cap_flags(), &names);
         let command = report.lines().last().unwrap();
         assert!(command.contains(&format!("--actor {alice}@{native}")));
-        assert!(command.contains("--signer alice"));
+        // alice signs for her root actor only, not for the one the call reached.
+        assert!(command.contains(&format!("--signer {alice}@{payroll}")));
+        assert!(!command.contains(&format!("--signer {alice}@{native}")));
     }
 
     #[test]
@@ -2035,7 +2080,11 @@ mod tests {
         assert!(command.starts_with(
             "spel --program payroll --fee-payer savings --binary 'my guests/payroll.bin' send --root "
         ));
-        assert!(command.contains(" --signer alice --gas-limit 900 --no-auto-actors -- set-meta "));
+        assert!(command.contains(&format!(
+            " --signer {}@{} --gas-limit 900 --no-auto-actors -- set-meta ",
+            id(1),
+            id(9)
+        )));
         assert!(command.ends_with(r#" --meta '{"uri":"ipfs://a b"}'"#));
     }
 
@@ -2074,9 +2123,11 @@ mod tests {
         .unwrap();
         let hint = seal_hint(bob, &prepared, &flags, &no_wallet());
         assert!(hint.contains(&format!("async message from private execution to {bob}")));
-        assert!(
-            hint.contains(" --signer alice --seal keys:bob.keys -- pay --employee keys:bob.keys")
-        );
+        assert!(hint.contains(&format!(
+            " --signer {}@{} --seal keys:bob.keys -- pay --employee keys:bob.keys",
+            id(1),
+            id(9)
+        )));
         assert!(!hint.contains("--no-auto-actors"));
     }
 
@@ -2235,8 +2286,28 @@ mod tests {
         }
 
         #[test]
-        fn a_fee_payer_with_an_unsigned_actor_is_refused() {
-            // bob (2) is the `--to` field's actor; paying from bob would authorize it.
+        fn signer_at_program_scopes_the_signature() {
+            // alice signs for her `to` actor on the token only, not for the root on the amm.
+            let call = format!(
+                "--root {}@{} --signer {}@{} -- transfer --to {} --amount 1",
+                hex(1),
+                hex(8),
+                hex(1),
+                hex(9),
+                hex(1)
+            );
+            let p = prepared(&call, None).unwrap();
+            assert_eq!(p.signers, [id(1)]);
+            let root = &p.list[0];
+            assert!(root.signs && !root.authorized());
+            let scoped = p.list.iter().find(|a| a.program == id(9)).unwrap();
+            assert!(scoped.authorized());
+        }
+
+        #[test]
+        fn a_fee_payer_with_an_unsigned_actor_signs_for_the_fee_alone() {
+            // bob (2) is the `--to` field's actor; bob pays, and his signature covers the fee,
+            // not that actor.
             let call = format!(
                 "--root {}@{} --signer {} -- transfer --to {} --amount 1",
                 hex(1),
@@ -2244,10 +2315,10 @@ mod tests {
                 hex(1),
                 hex(2)
             );
-            let error = prepared(&call, Some(&hex(2))).err().expect("refused");
-            assert!(error.contains("doesn't sign"), "{error}");
-            assert!(error.contains("from field `to`"), "{error}");
-            // As a signer, or with no actor in the call, it pays.
+            let p = prepared(&call, Some(&hex(2))).unwrap();
+            let to = p.list.iter().find(|a| a.account == id(2)).unwrap();
+            assert!(!to.authorized() && !to.signs);
+            // As a signer, or with no actor in the call, it pays too.
             let signed = format!(
                 "--root {}@{} --signer {} --signer {} -- transfer --to {} --amount 1",
                 hex(1),

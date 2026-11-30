@@ -159,8 +159,8 @@ Fee payer: $PAYER
 - The **access list** is every actor the transaction may touch; LEZ refuses messages to anything
   undeclared. SPEL added alice because `holding` is an account field; `mint_authority` names
   usdc, which is already the root.
-- **Signers** are explicit. A signature authorizes every actor of that account in the
-  transaction, which is why SPEL lists them.
+- **Signers** are explicit. A signature authorizes its account's actors in the access list
+  (`--signer alice@token` would authorize just that one), which is why SPEL lists them.
 
 After inclusion it prints what changed:
 
