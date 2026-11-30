@@ -102,7 +102,17 @@ impl std::fmt::Display for ParsedValue {
     }
 }
 
+/// Little-endian `u32` limbs of `bytes`, four bytes each (a trailing partial limb is dropped).
+fn le_u32_limbs(bytes: &[u8]) -> Vec<u32> {
+    let (limbs, _) = bytes.as_chunks::<4>();
+    limbs.iter().map(|limb| u32::from_le_bytes(*limb)).collect()
+}
+
 /// Parse a CLI string value according to its IDL type.
+///
+/// # Errors
+///
+/// When `raw` isn't a valid value of `ty`, or `ty` names a type the IDL doesn't define.
 pub fn parse_value(raw: &str, ty: &IdlType, types: &[IdlTypeDef]) -> Result<ParsedValue, String> {
     match ty {
         IdlType::Primitive(p) => parse_primitive(raw, p),
@@ -133,7 +143,7 @@ fn parse_defined(raw: &str, name: &str, types: &[IdlTypeDef]) -> Result<ParsedVa
         .ok_or_else(|| format!("type '{name}' not found in the IDL's type section"))?;
     if def.kind == "struct" {
         let json: serde_json::Value = serde_json::from_str(raw)
-            .map_err(|_| format!("expected a JSON object for struct '{name}'"))?;
+            .map_err(|e| format!("expected a JSON object for struct '{name}': {e}"))?;
         return Ok(ParsedValue::Struct(parse_json_fields(
             &json,
             &def.fields,
@@ -157,17 +167,22 @@ fn parse_defined(raw: &str, name: &str, types: &[IdlTypeDef]) -> Result<ParsedVa
     }
 
     // JSON object
-    let json: serde_json::Value = serde_json::from_str(raw).map_err(|_| {
+    // Neither a variant name nor JSON: the JSON error says less than the list of variants.
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(raw) else {
         let names: Vec<&str> = def.variants.iter().map(|v| v.name.as_str()).collect();
-        format!(
+        return Err(format!(
             "expected one of [{}] or a JSON object for '{name}'",
             names.join(", ")
-        )
-    })?;
-    let obj = json.as_object().filter(|o| o.len() == 1).ok_or_else(|| {
-        "expected a JSON object with exactly one key (the variant name)".to_string()
-    })?;
-    let (variant_name, payload) = obj.iter().next().expect("len checked above");
+        ));
+    };
+    let (variant_name, payload) = match json.as_object().map(|o| (o.len(), o.iter().next())) {
+        Some((1, Some(entry))) => entry,
+        _ => {
+            return Err(
+                "expected a JSON object with exactly one key (the variant name)".to_string(),
+            )
+        },
+    };
 
     let (index, variant) = def
         .variants
@@ -290,11 +305,7 @@ fn parse_program_id(raw: &str) -> Result<ParsedValue, String> {
         Ok(ParsedValue::U32Array(vals))
     } else if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
         let bytes = hex_decode(raw)?;
-        let mut vals = Vec::with_capacity(8);
-        for chunk in bytes.chunks(4) {
-            vals.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        Ok(ParsedValue::U32Array(vals))
+        Ok(ParsedValue::U32Array(le_u32_limbs(&bytes)))
     } else {
         // base58 (or 0x-prefixed hex) ImageID → little-endian u32 limbs, matching the bare-hex
         // branch above so all representations of the same ProgramId agree.
@@ -313,12 +324,13 @@ fn parse_program_id(raw: &str) -> Result<ParsedValue, String> {
                 raw
             ));
         }
-        let bytes = crate::hex::decode_bytes_32(raw).map_err(|_| {
-            format!(
+        // The decode error is about one form; this names all three.
+        let Ok(bytes) = crate::hex::decode_bytes_32(raw) else {
+            return Err(format!(
                 "Invalid ProgramId '{}': expected 8 comma-separated u32s, a 64-char hex ImageID, or base58",
                 raw
-            )
-        })?;
+            ));
+        };
         // Hex is unambiguous (fixed 64-char length, validated on decode); base58 is dense,
         // so require the decoded bytes to re-encode to exactly the input — rejecting
         // non-canonical / accidentally-32-byte-decodable strings rather than accepting them.
@@ -337,11 +349,7 @@ fn parse_program_id(raw: &str) -> Result<ParsedValue, String> {
                 ));
             }
         }
-        let mut vals = Vec::with_capacity(8);
-        for chunk in bytes.chunks(4) {
-            vals.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        Ok(ParsedValue::U32Array(vals))
+        Ok(ParsedValue::U32Array(le_u32_limbs(&bytes)))
     }
 }
 
@@ -376,8 +384,9 @@ fn parse_array(raw: &str, elem_type: &IdlType, size: usize) -> Result<ParsedValu
                         size
                     ));
                 }
-                let mut bytes = vec![0u8; size];
-                bytes[..str_bytes.len()].copy_from_slice(str_bytes);
+                // Right-padded with zeros.
+                let mut bytes = str_bytes.to_vec();
+                bytes.resize(size, 0);
                 Ok(ParsedValue::ByteArray(bytes))
             }
         },

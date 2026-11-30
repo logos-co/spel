@@ -60,7 +60,9 @@ pub fn seed_from_str(s: &str) -> [u8; 32] {
     let src = s.as_bytes();
     assert!(src.len() <= 32, "seed string '{s}' exceeds 32 bytes");
     let mut bytes = [0u8; 32];
-    bytes[..src.len()].copy_from_slice(src);
+    for (dst, &b) in bytes.iter_mut().zip(src) {
+        *dst = b;
+    }
     bytes
 }
 
@@ -77,14 +79,15 @@ pub fn seed_from_str(s: &str) -> [u8; 32] {
 pub fn compute_pda(account_id: &AccountId, seeds: &[&[u8; 32]]) -> AccountId {
     assert!(!seeds.is_empty(), "PDA requires at least one seed");
 
-    let combined = if seeds.len() == 1 {
-        *seeds[0]
-    } else {
-        let mut hasher = Sha256::new();
-        for seed in seeds {
-            hasher.update(seed);
-        }
-        hasher.finalize().into()
+    let combined = match seeds {
+        [only] => **only,
+        _ => {
+            let mut hasher = Sha256::new();
+            for seed in seeds {
+                hasher.update(seed);
+            }
+            hasher.finalize().into()
+        },
     };
 
     let pda_seed = PdaSeed::new(combined);
@@ -109,14 +112,15 @@ pub fn compute_private_pda(
 ) -> AccountId {
     assert!(!seeds.is_empty(), "PDA requires at least one seed");
 
-    let combined = if seeds.len() == 1 {
-        *seeds[0]
-    } else {
-        let mut hasher = Sha256::new();
-        for seed in seeds {
-            hasher.update(seed);
-        }
-        hasher.finalize().into()
+    let combined = match seeds {
+        [only] => **only,
+        _ => {
+            let mut hasher = Sha256::new();
+            for seed in seeds {
+                hasher.update(seed);
+            }
+            hasher.finalize().into()
+        },
     };
 
     let pda_seed = PdaSeed::new(combined);
@@ -156,7 +160,9 @@ pub fn compute_pda_raw(account_id: &AccountId, seeds: &[&[u8]]) -> Result<Accoun
             return Err(format!("PDA seed exceeds 32 bytes ({len})"));
         }
         let mut padded = [0u8; 32];
-        padded[..len].copy_from_slice(seed);
+        for (dst, &b) in padded.iter_mut().zip(seed.iter()) {
+            *dst = b;
+        }
         arrays.push(padded);
     }
     let refs: Vec<&[u8; 32]> = arrays.iter().collect();
@@ -186,10 +192,10 @@ pub fn parse_bytes32(input: &str) -> Result<[u8; 32], String> {
     if hex_part.len() == 64 {
         let mut arr = [0u8; 32];
         let mut ok = true;
-        for (i, chunk) in hex_part.as_bytes().chunks(2).enumerate() {
+        for (slot, chunk) in arr.iter_mut().zip(hex_part.as_bytes().chunks(2)) {
             if let Ok(byte_str) = std::str::from_utf8(chunk) {
                 if let Ok(b) = u8::from_str_radix(byte_str, 16) {
-                    arr[i] = b;
+                    *slot = b;
                     continue;
                 }
             }

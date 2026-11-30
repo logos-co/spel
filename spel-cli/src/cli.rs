@@ -124,11 +124,11 @@ pub fn print_message_help(message: &IdlMessage) {
 pub fn parse_message_args(args: &[String], message: &IdlMessage) -> HashMap<String, Vec<String>> {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     let mut i = 0;
-    while i < args.len() {
-        if let Some(key) = args[i].strip_prefix("--") {
+    while let Some(arg) = args.get(i) {
+        if let Some(key) = arg.strip_prefix("--") {
             let key = key.to_string();
-            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
-                map.entry(key).or_default().push(args[i + 1].clone());
+            if let Some(value) = args.get(i + 1).filter(|next| !next.starts_with("--")) {
+                map.entry(key).or_default().push(value.clone());
                 i += 2;
             } else {
                 let is_bool = message.fields.iter().any(|f| {

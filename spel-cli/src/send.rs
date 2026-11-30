@@ -747,13 +747,18 @@ fn print_guardrail(prepared: &Prepared, flags: &SendFlags, names: &Names<'_>) {
 
 /// What [`print_guardrail`] prints; an exported transaction's summary.
 fn guardrail(prepared: &Prepared, flags: &SendFlags, names: &Names<'_>) -> String {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "plan puts the root first in every access list"
+    )]
+    let root = &prepared.list[0];
     let mut out: Vec<String> = Vec::new();
     out.push(format!(
         "{} (tag {}, {} bytes) to {}{}",
         to_kebab(&prepared.message_name),
         prepared.tag,
         prepared.bytes.len(),
-        actor_name(names, prepared.list[0].account, prepared.list[0].program),
+        actor_name(names, root.account, root.program),
         if prepared.private {
             ", as a privacy-preserving transaction"
         } else {
@@ -832,9 +837,14 @@ fn guardrail(prepared: &Prepared, flags: &SendFlags, names: &Names<'_>) -> Strin
 }
 
 fn dry_run_json(prepared: &Prepared, flags: &SendFlags) -> Value {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "plan puts the root first in every access list"
+    )]
+    let root = &prepared.list[0];
     json!({
         "message": { "name": prepared.message_name, "tag": prepared.tag, "hex": hex_encode(&prepared.bytes) },
-        "root": { "account": prepared.list[0].account.to_string(), "program": prepared.list[0].program.to_string() },
+        "root": { "account": root.account.to_string(), "program": root.program.to_string() },
         "actors": prepared.list.iter().map(|p| json!({
             "account": p.account.to_string(),
             "program": p.program.to_string(),
@@ -1536,8 +1546,13 @@ fn explicit_command(list: &[Planned], flags: &SendFlags, names: &Names<'_>, infe
     };
     let mut words = vec!["spel".to_owned()];
     words.extend(flags.globals.iter().cloned());
-    words.extend(["send".to_owned(), "--root".to_owned(), actor(&list[0])]);
-    for planned in &list[1..] {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "plan puts the root first in every access list"
+    )]
+    let (root, others) = (&list[0], &list[1..]);
+    words.extend(["send".to_owned(), "--root".to_owned(), actor(root)]);
+    for planned in others {
         if planned.reason != "--signer" {
             words.extend(["--actor".to_owned(), actor(planned)]);
         }
@@ -1588,6 +1603,10 @@ fn report_changes(
     block: u64,
     idl: &SpelIdl,
 ) {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "plan puts the root first in every access list"
+    )]
     let root_program = list[0].program;
     let changed: Vec<_> = list
         .iter()

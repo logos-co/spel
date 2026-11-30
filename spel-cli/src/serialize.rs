@@ -240,8 +240,9 @@ impl DynamicValue {
             DynamicValue::I64(v) => out.extend_from_slice(&v.to_le_bytes()),
             DynamicValue::I128(v) => out.extend_from_slice(&v.to_le_bytes()),
             DynamicValue::Str(s) => {
-                let len = u32::try_from(s.len())
-                    .map_err(|_| SerializeError::Borsh("string exceeds u32 length".into()))?;
+                let Ok(len) = u32::try_from(s.len()) else {
+                    return Err(SerializeError::Borsh("string exceeds u32 length".into()));
+                };
                 out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
             },
@@ -252,8 +253,9 @@ impl DynamicValue {
                 }
             },
             DynamicValue::Seq(elems) => {
-                let len = u32::try_from(elems.len())
-                    .map_err(|_| SerializeError::Borsh("sequence exceeds u32 length".into()))?;
+                let Ok(len) = u32::try_from(elems.len()) else {
+                    return Err(SerializeError::Borsh("sequence exceeds u32 length".into()));
+                };
                 out.extend_from_slice(&len.to_le_bytes());
                 for elem in elems {
                     elem.write_borsh(out)?;
@@ -279,11 +281,12 @@ impl DynamicValue {
 /// Borsh encodes an enum variant as a single tag byte, so an index past 255 has
 /// no representation.
 fn variant_tag(index: u32) -> Result<u8, SerializeError> {
-    u8::try_from(index).map_err(|_| {
-        SerializeError::Borsh(format!(
+    let Ok(tag) = u8::try_from(index) else {
+        return Err(SerializeError::Borsh(format!(
             "variant index {index} exceeds the 255 Borsh encodes in one tag byte"
-        ))
-    })
+        )));
+    };
+    Ok(tag)
 }
 
 /// Serialize a message to the Borsh wire format LEZ delivers to the program (`Vec<u8>`).

@@ -3,6 +3,14 @@
 //!
 //! Regenerate the goldens after an intended change with `UPDATE_GOLDEN=1 cargo test`.
 
+// Test helpers outside #[test] functions: clippy.toml's allow-*-in-tests covers only the tests.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn
+)]
+
 use std::path::{Path, PathBuf};
 
 use serde_json::json;

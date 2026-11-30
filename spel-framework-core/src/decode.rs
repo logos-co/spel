@@ -119,17 +119,12 @@ fn decode_enum(
     idl: &SpelIdl,
 ) -> Result<Value, String> {
     let variant_idx = read_u8(cursor)? as usize;
-    let Some(max) = variants.len().checked_sub(1) else {
-        return Err(format!(
-            "enum variant index {variant_idx}: the enum has no variants"
-        ));
+    let Some(variant) = variants.get(variant_idx) else {
+        return Err(match variants.len().checked_sub(1) {
+            None => format!("enum variant index {variant_idx}: the enum has no variants"),
+            Some(max) => format!("enum variant index {variant_idx} out of range (max {max})"),
+        });
     };
-    if variant_idx > max {
-        return Err(format!(
-            "enum variant index {variant_idx} out of range (max {max})"
-        ));
-    }
-    let variant = &variants[variant_idx];
     if variant.fields.is_empty() {
         return Ok(json!(variant.name));
     }
@@ -222,15 +217,15 @@ fn decode_primitive(cursor: &mut &[u8], name: &str) -> Result<Value, String> {
 // ── cursor helpers ────────────────────────────────────────────────────────────
 
 fn read_exact(cursor: &mut &[u8], buf: &mut [u8]) -> Result<(), String> {
-    if cursor.len() < buf.len() {
+    let Some((head, tail)) = cursor.split_at_checked(buf.len()) else {
         return Err(format!(
             "unexpected end of data: need {} bytes, have {}",
             buf.len(),
             cursor.len()
         ));
-    }
-    buf.copy_from_slice(&cursor[..buf.len()]);
-    *cursor = &cursor[buf.len()..];
+    };
+    buf.copy_from_slice(head);
+    *cursor = tail;
     Ok(())
 }
 

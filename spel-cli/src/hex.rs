@@ -4,12 +4,17 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// Decode a hex string (no `0x` prefix) into bytes.
+///
+/// # Errors
+///
+/// When the string has an odd length or a character that isn't a hex digit.
 pub fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
     // Slicing by byte index below needs single-byte characters; anything else isn't hex anyway.
     if let Some((i, c)) = hex.char_indices().find(|(_, c)| !c.is_ascii()) {
         return Err(format!("Invalid hex at position {i}: '{c}'"));
     }
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(format!("Hex string has odd length: {}", hex.len()));
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);
@@ -23,11 +28,19 @@ pub fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
 
 /// Decode a 32-byte value from base58 or hex string.
 /// Strips "Public/" or "Private/" prefix if present before decoding.
+///
+/// # Errors
+///
+/// When the input is neither 32 bytes of base58 nor 64 hex characters.
 pub fn decode_bytes_32(input: &str) -> Result<[u8; 32], String> {
     spel_framework_core::pda::parse_bytes32(input)
 }
 
 /// Parse an account ID, returning the decoded bytes and whether it had a "Private/" prefix.
+///
+/// # Errors
+///
+/// When the id doesn't decode to 32 bytes (see [`decode_bytes_32`]).
 pub fn parse_account_id(input: &str) -> Result<([u8; 32], bool), String> {
     let is_private = input.starts_with("Private/");
     let bytes = decode_bytes_32(input)?;

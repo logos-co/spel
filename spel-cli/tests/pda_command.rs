@@ -1,5 +1,13 @@
 //! `spel pda` regression tests against the real binary: public PDAs from raw seeds.
 
+// Test helpers outside #[test] functions: clippy.toml's allow-*-in-tests covers only the tests.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn
+)]
+
 use lee_core::account::AccountId;
 use lee_core::program::PdaSeed;
 use sha2::{Digest, Sha256};

@@ -88,6 +88,10 @@ impl SpelConfig {
     }
 
     /// Load and parse a `spel.toml` file at the given path.
+    ///
+    /// # Errors
+    ///
+    /// When the file can't be read, isn't valid TOML, or has both `[program]` and `[programs]`.
     pub fn load(path: &Path) -> Result<SpelConfig, String> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
@@ -117,6 +121,11 @@ impl SpelConfig {
     /// - `name = None` + `[program]` exists → use it
     /// - `name = None` + exactly one `[programs.x]` → use it
     /// - `name = None` + multiple `[programs]` → error
+    ///
+    /// # Errors
+    ///
+    /// When `name` isn't a `[programs]` entry, or no name is given and the file has no program or
+    /// several.
     pub fn resolve_program(&self, name: Option<&str>) -> Result<&ProgramConfig, String> {
         if let Some(name) = name {
             // Explicit name: must be in [programs.<name>]
@@ -142,8 +151,9 @@ impl SpelConfig {
             return Ok(cfg);
         }
         if let Some(programs) = &self.programs {
-            if programs.len() == 1 {
-                return Ok(programs.values().next().unwrap());
+            let mut values = programs.values();
+            if let (Some(only), None) = (values.next(), values.next()) {
+                return Ok(only);
             }
             if programs.is_empty() {
                 return Err("spel.toml has no programs defined".to_string());

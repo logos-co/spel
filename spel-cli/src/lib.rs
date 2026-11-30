@@ -81,63 +81,67 @@ pub async fn run() {
     let mut inspect_format: Option<String> = None;
     let mut fee_payer: Option<String> = None;
     let mut binary_args: Vec<String> = Vec::new();
-    let mut remaining_args: Vec<String> = vec![args[0].clone()];
-    let mut i = 1;
+    let program_name = args.first().cloned().unwrap_or_else(|| "spel".to_owned());
+    let mut remaining_args: Vec<String> = vec![program_name.clone()];
     // Global options after `send`'s or `encode`'s message name, which a field of that name would
     // otherwise lose to them (checked once the message is known).
     let message_at = message_index(&args);
     let mut late_globals: Vec<String> = Vec::new();
 
-    while i < args.len() {
+    // An option's value, which must be there and not look like another option.
+    let required = |value: Option<(usize, &String)>, error: &str| -> String {
+        match value {
+            Some((_, value)) if !value.starts_with('-') => value.clone(),
+            _ => {
+                eprintln!("{error}");
+                process::exit(1);
+            },
+        }
+    };
+    let mut args_iter = args.iter().enumerate().skip(1);
+    while let Some((i, arg)) = args_iter.next() {
         if message_at.is_some_and(|m| i > m) {
-            if let Some(name) = global_field_name(&args[i]) {
+            if let Some(name) = global_field_name(arg) {
                 late_globals.push(name);
             }
         }
-        match args[i].as_str() {
+        match arg.as_str() {
             "--" => {
                 // Everything after `--` is passed through as instruction args
-                remaining_args.extend_from_slice(&args[i + 1..]);
+                remaining_args.extend(args_iter.map(|(_, arg)| arg.clone()));
                 break;
             },
             "--idl" | "-i" => {
-                i += 1;
-                if i < args.len() {
-                    idl_path = args[i].clone();
+                if let Some((_, value)) = args_iter.next() {
+                    idl_path = value.clone();
                 }
             },
             "--program" | "-p" => {
-                i += 1;
-                if i < args.len() {
-                    program_ref = Some(args[i].clone());
+                if let Some((_, value)) = args_iter.next() {
+                    program_ref = Some(value.clone());
                 }
             },
             "--program-id" => {
                 eprintln!("⚠️  --program-id is deprecated. Use --program <HEX> instead.");
-                i += 1;
-                if i < args.len() {
-                    program_ref = Some(args[i].clone());
+                if let Some((_, value)) = args_iter.next() {
+                    program_ref = Some(value.clone());
                 }
             },
             "--type" | "-t" => {
-                i += 1;
-                if i < args.len() {
-                    type_name = Some(args[i].clone());
+                if let Some((_, value)) = args_iter.next() {
+                    type_name = Some(value.clone());
                 }
             },
             "--data" | "-d" => {
-                i += 1;
-                if i < args.len() {
-                    data_hex = Some(args[i].clone());
+                if let Some((_, value)) = args_iter.next() {
+                    data_hex = Some(value.clone());
                 }
             },
             "--format" => {
-                i += 1;
-                if i >= args.len() || args[i].starts_with('-') {
-                    eprintln!("❌ --format requires a value: text, hex, or json");
-                    process::exit(1);
-                }
-                inspect_format = Some(args[i].clone());
+                inspect_format = Some(required(
+                    args_iter.next(),
+                    "❌ --format requires a value: text, hex, or json",
+                ));
             },
             s if s.starts_with("--format=") => {
                 let val = &s["--format=".len()..];
@@ -148,24 +152,19 @@ pub async fn run() {
                 inspect_format = Some(val.to_string());
             },
             "--fee-payer" => {
-                i += 1;
-                if i >= args.len() || args[i].starts_with('-') {
-                    eprintln!("❌ --fee-payer requires an account id");
-                    process::exit(1);
-                }
-                fee_payer = Some(args[i].clone());
+                fee_payer = Some(required(
+                    args_iter.next(),
+                    "❌ --fee-payer requires an account id",
+                ));
             },
             "--binary" => {
-                i += 1;
-                if i >= args.len() || args[i].starts_with('-') {
-                    eprintln!("❌ --binary requires the program binary's path");
-                    process::exit(1);
-                }
-                binary_args.push(args[i].clone());
+                binary_args.push(required(
+                    args_iter.next(),
+                    "❌ --binary requires the program binary's path",
+                ));
             },
-            _ => remaining_args.push(args[i].clone()),
+            _ => remaining_args.push(arg.clone()),
         }
-        i += 1;
     }
 
     // An --idl given on the command line wins over spel.toml.
@@ -201,17 +200,19 @@ pub async fn run() {
     let mut program_address: Option<String> = None;
 
     if let Some(ref value) = program_ref {
-        let resolved_from_config = config.as_ref().and_then(|(_, cfg)| {
+        let resolved_from_config = config.as_ref().and_then(|(path, cfg)| {
             if cfg.has_program(value) {
-                cfg.resolve_program(Some(value)).ok()
+                cfg.resolve_program(Some(value))
+                    .ok()
+                    .map(|prog| (path, prog))
             } else {
                 None
             }
         });
 
-        if let Some(prog) = resolved_from_config {
+        if let Some((config_path, prog)) = resolved_from_config {
             // Config name → address, IDL and binary from the config entry
-            let config_dir = config.as_ref().unwrap().0.parent().unwrap();
+            let config_dir = config_path.parent().unwrap_or(std::path::Path::new("."));
             if idl_path.is_empty() {
                 if let Some(ref idl) = prog.idl {
                     idl_path = config_dir.join(idl).to_string_lossy().to_string();
@@ -241,7 +242,7 @@ pub async fn run() {
     if let Some((ref config_path, ref cfg)) = config {
         if program_ref.is_none() {
             if let Ok(prog) = cfg.resolve_program(None) {
-                let config_dir = config_path.parent().unwrap();
+                let config_dir = config_path.parent().unwrap_or(std::path::Path::new("."));
                 if idl_path.is_empty() {
                     if let Some(ref idl) = prog.idl {
                         idl_path = config_dir.join(idl).to_string_lossy().to_string();
@@ -273,11 +274,14 @@ pub async fn run() {
         }
     };
 
+    // The arguments after the command name.
+    let command_args: &[String] = remaining_args.get(2..).unwrap_or_default();
+
     // Handle commands that don't need an IDL
     if let Some(cmd) = remaining_args.get(1).map(|s| s.as_str()) {
         match cmd {
             "program-id" => {
-                inspect_binaries(&remaining_args[2..], inspect_format.as_deref());
+                inspect_binaries(command_args, inspect_format.as_deref());
                 return;
             },
             "program-info" => {
@@ -292,8 +296,7 @@ pub async fn run() {
                 let mut target: Option<String> = None;
                 let mut verify = false;
                 let mut verify_binary: Option<String> = None;
-                let mut rest = remaining_args[2..].iter();
-                while let Some(arg) = rest.next() {
+                for arg in command_args {
                     match arg.as_str() {
                         "-h" | "--help" => {
                             println!("{}", program_info::USAGE);
@@ -326,21 +329,22 @@ pub async fn run() {
                 }
                 // A spel.toml name brings its address and binary; else an address, else the
                 // global program.
-                let (address, binary) = match target {
-                    Some(name)
-                        if config
-                            .as_ref()
-                            .is_some_and(|(_, cfg)| cfg.has_program(&name)) =>
-                    {
-                        let (path, cfg) = config.as_ref().unwrap();
+                let named = target.as_ref().and_then(|name| {
+                    config
+                        .as_ref()
+                        .filter(|(_, cfg)| cfg.has_program(name))
+                        .map(|(path, cfg)| (name.clone(), path, cfg))
+                });
+                let (address, binary) = match (named, target) {
+                    (Some((name, path, cfg)), _) => {
                         let prog = cfg.resolve_program(Some(&name)).unwrap_or_else(|e| {
                             eprintln!("❌ {e}");
                             process::exit(1);
                         });
-                        let binary = prog
-                            .binary
-                            .as_ref()
-                            .map(|b| path.parent().unwrap().join(b).to_string_lossy().to_string());
+                        let binary = prog.binary.as_ref().map(|b| {
+                            let dir = path.parent().unwrap_or(std::path::Path::new("."));
+                            dir.join(b).to_string_lossy().to_string()
+                        });
                         let address = prog.address.clone().unwrap_or_else(|| {
                             eprintln!(
                                 "❌ spel.toml program '{name}' has no `address`: deploy it first"
@@ -349,8 +353,8 @@ pub async fn run() {
                         });
                         (address, binary_args.first().cloned().or(binary))
                     },
-                    Some(address) => (address, binary_args.first().cloned()),
-                    None => (
+                    (None, Some(address)) => (address, binary_args.first().cloned()),
+                    (None, None) => (
                         program_address.clone().unwrap_or_else(|| {
                             eprintln!(
                                 "❌ spel program-info needs a program: NAME|ADDRESS, --program,"
@@ -431,8 +435,8 @@ pub async fn run() {
                     eprintln!("{}", generate_idl::USAGE);
                     process::exit(1);
                 };
-                let parsed = generate_idl::parse_args(&remaining_args[2..])
-                    .unwrap_or_else(|e| usage_error(e));
+                let parsed =
+                    generate_idl::parse_args(command_args).unwrap_or_else(|e| usage_error(e));
                 // spel.toml fills the gaps when --program names one of its programs, or when no
                 // crate directory is given (then its default program). A crate directory alone
                 // never picks up another program's settings.
@@ -480,7 +484,7 @@ pub async fn run() {
                 }
                 match spel_framework_core::idl_gen::generate_idl(&options, |w| eprintln!("⚠️  {w}"))
                 {
-                    Ok(idl) => println!("{}", idl.to_json_pretty().unwrap()),
+                    Ok(idl) => print_idl_json(&idl),
                     Err(e) => {
                         eprintln!("❌ {e}");
                         process::exit(1);
@@ -488,26 +492,22 @@ pub async fn run() {
                 }
                 return;
             },
-            "pda" if private_cmds::is_private_pda(&remaining_args[2..]) => {
+            "pda" if private_cmds::is_private_pda(command_args) => {
                 let program = program_address.clone().unwrap_or_else(|| {
                     eprintln!("❌ a private PDA needs its program: pass --program");
                     eprintln!("{}", private_cmds::PDA_USAGE);
                     process::exit(1);
                 });
-                private_cmds::pda_command(
-                    &remaining_args[2..],
-                    &program,
-                    config_programs(config.as_ref()),
-                )
-                .await;
+                private_cmds::pda_command(command_args, &program, config_programs(config.as_ref()))
+                    .await;
                 return;
             },
             "blind" => {
-                private_cmds::blind_command(&remaining_args[2..]);
+                private_cmds::blind_command(command_args);
                 return;
             },
             "init" => {
-                let rest = &remaining_args[2..];
+                let rest = command_args;
                 if rest.iter().any(|a| a == "-h" || a == "--help") {
                     println!("{}", init::USAGE);
                     println!();
@@ -546,7 +546,7 @@ pub async fn run() {
             },
             "transfer" => {
                 private_cmds::transfer_command(
-                    &remaining_args[2..],
+                    command_args,
                     program_address.as_deref(),
                     config_programs(config.as_ref()),
                 )
@@ -564,7 +564,7 @@ pub async fn run() {
                 };
                 let mut hash: Option<String> = None;
                 let mut wait = false;
-                for arg in &remaining_args[2..] {
+                for arg in command_args {
                     match arg.as_str() {
                         "-h" | "--help" => {
                             println!("{}", tx::USAGE);
@@ -602,7 +602,7 @@ pub async fn run() {
                 return;
             },
             "sign" | "submit" => {
-                let rest = &remaining_args[2..];
+                let rest = command_args;
                 if rest.iter().any(|a| a == "-h" || a == "--help") {
                     if cmd == "sign" {
                         println!("{}", exchange::SIGN_USAGE);
@@ -640,13 +640,14 @@ pub async fn run() {
                 exchange::sign_command(rest, &wallet, idl.as_ref(), &names);
                 return;
             },
-            "pda" if program_address.is_some() => {
+            "pda" => {
                 // Usage: <bin> --program <address> pda <seed1> [seed2] ...
-                let mut raw_args =
-                    vec!["--program-id".to_string(), program_address.clone().unwrap()];
-                raw_args.extend_from_slice(&remaining_args[2..]);
-                compute_pda_raw(&raw_args);
-                return;
+                if let Some(address) = &program_address {
+                    let mut raw_args = vec!["--program-id".to_string(), address.clone()];
+                    raw_args.extend_from_slice(command_args);
+                    compute_pda_raw(&raw_args);
+                    return;
+                }
             },
             command @ ("deploy" | "upgrade" | "finalize") => {
                 let (usage, help) = match command {
@@ -657,7 +658,7 @@ pub async fn run() {
                 let mut immutable = false;
                 let mut save = true;
                 let mut binary: Option<String> = None;
-                for arg in &remaining_args[2..] {
+                for arg in command_args {
                     match arg.as_str() {
                         "--immutable" if command != "finalize" => immutable = true,
                         "--no-save" if command == "deploy" => save = false,
@@ -723,7 +724,7 @@ pub async fn run() {
     }
 
     if idl_path.is_empty() {
-        eprintln!("Usage: {} [OPTIONS] <COMMAND> [ARGS]", args[0]);
+        eprintln!("Usage: {program_name} [OPTIONS] <COMMAND> [ARGS]");
         eprintln!();
         eprintln!(
             "Tip: create a spel.toml with [program] or [programs.<name>] to avoid passing flags."
@@ -804,23 +805,21 @@ pub async fn run() {
     let idl = load_idl(&idl_path);
 
     let subcmd = remaining_args.get(1).map(|s| s.as_str());
-    let binary_name = std::path::Path::new(&args[0])
+    let binary_name = std::path::Path::new(&program_name)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| args[0].clone());
+        .unwrap_or_else(|| program_name.clone());
 
     match subcmd {
         Some("--help") | Some("-h") | None => {
             print_help(&idl, &binary_name);
         },
-        Some("idl") => {
-            println!("{}", idl.to_json_pretty().unwrap());
-        },
+        Some("idl") => print_idl_json(&idl),
         Some("program-id") => {
-            inspect_binaries(&remaining_args[2..], inspect_format.as_deref());
+            inspect_binaries(command_args, inspect_format.as_deref());
         },
         Some("send") => {
-            if let Some(message) = send::parse_send_args(&remaining_args[2..])
+            if let Some(message) = send::parse_send_args(command_args)
                 .ok()
                 .and_then(|flags| idl.message(&flags.message).cloned())
             {
@@ -828,7 +827,7 @@ pub async fn run() {
             }
             let programs = config_programs(config.as_ref());
             send::send_command(
-                &remaining_args[2..],
+                command_args,
                 &idl,
                 program_address.as_deref(),
                 fee_payer.as_deref(),
@@ -841,7 +840,7 @@ pub async fn run() {
         },
         Some("encode") => {
             let name = remaining_args.get(2).unwrap_or_else(|| {
-                eprintln!("Usage: {} encode <MESSAGE> [--field value ...]", args[0]);
+                eprintln!("Usage: {program_name} encode <MESSAGE> [--field value ...]");
                 process::exit(1);
             });
             let message = idl.message(name).unwrap_or_else(|| {
@@ -850,7 +849,7 @@ pub async fn run() {
                 process::exit(1);
             });
             refuse_late_globals(&late_globals, message);
-            let values = parse_message_args(&remaining_args[3..], message);
+            let values = parse_message_args(remaining_args.get(3..).unwrap_or_default(), message);
             match encode_message(&idl, message, &values) {
                 Ok(bytes) => println!("{}", hex::hex_encode(&bytes)),
                 Err(e) => {
@@ -866,7 +865,7 @@ pub async fn run() {
         },
         Some(cmd) => match idl.message(cmd) {
             Some(message) => {
-                parse_message_args(&remaining_args[2..], message);
+                parse_message_args(command_args, message);
                 eprintln!("❌ Messages are sent with `spel send`:");
                 eprintln!("   {}", send::USAGE);
                 process::exit(1);
@@ -1162,6 +1161,17 @@ fn load_idl(path: &str) -> SpelIdl {
 /// One seed is the PDA seed itself, several are combined as SHA-256(seed1 || seed2 || ...)
 /// ([`private_cmds::combine_seeds`]). Output: the base58 `AccountId::for_public_pda`.
 ///
+/// Print an IDL as pretty JSON, or exit 1 if it can't be serialized.
+fn print_idl_json(idl: &SpelIdl) {
+    match idl.to_json_pretty() {
+        Ok(json) => println!("{json}"),
+        Err(e) => {
+            eprintln!("❌ serializing the IDL: {e}");
+            process::exit(1);
+        },
+    }
+}
+
 /// Example:
 ///   spel --program multisig pda multisig_vault__ <create_key_hex>
 fn compute_pda_raw(args: &[String]) {
@@ -1169,8 +1179,11 @@ fn compute_pda_raw(args: &[String]) {
     use lee_core::program::PdaSeed;
 
     // Parse --program-id (the program's deployed account, since LEZ v0.2.5)
-    let pid_hex = match args.windows(2).find(|w| w[0] == "--program-id") {
-        Some(w) => &w[1],
+    let pid_hex = match args.windows(2).find_map(|pair| match pair {
+        [flag, value] if flag == "--program-id" => Some(value),
+        _ => None,
+    }) {
+        Some(value) => value,
         None => {
             eprintln!("Usage: pda --program-id <address> <seed1> [seed2] ...");
             process::exit(1);

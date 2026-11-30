@@ -1,6 +1,14 @@
 //! `spel encode` and offline `spel inspect --data` against the real binary, with the golden
 //! token IDL from spel-framework-core's fixtures.
 
+// Test helpers outside #[test] functions: clippy.toml's allow-*-in-tests covers only the tests.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn
+)]
+
 use std::process::Command;
 
 fn token_idl() -> String {
