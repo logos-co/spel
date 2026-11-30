@@ -606,7 +606,8 @@ spel send --root alice --signer alice -- increment --by 2
 spel inspect alice@my_counter
 ```
 
-The guest needs Docker and `cargo risczero` (`rzup`).
+The guest needs Docker and `cargo risczero` (`rzup`). Proving a private call, and the LEZ
+sequencer, need the r0vm 3.1 server (`rzup install`).
 
 ---
 

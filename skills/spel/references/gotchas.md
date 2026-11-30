@@ -84,6 +84,15 @@ the wallet picks one of its own. Accounts created by `spel deploy` (headers, seg
 wallet but hold nothing. `deploy`, `upgrade` and `finalize` read `--fee-payer` as an account id: a
 wallet label is refused there (`send` takes labels).
 
+### A public account's key rotates with every nonce
+
+On LEZ v0.4 each signature commits to the account's next key, which signs its next transaction.
+The account's id comes from its initial key, so it never changes, and every key derives from the
+account's secret: back an account up, or move it to another wallet, with `wallet account import
+public --secret <HEX>`. The rotation is why a transaction signed in several wallets takes two
+rounds of `spel sign` (every next key first, then the signatures), and why an exported file goes
+stale once a signer sends anything else.
+
 ## Programs and IDLs
 
 ### A program is its address, not its ImageID

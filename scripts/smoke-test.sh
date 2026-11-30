@@ -6,7 +6,8 @@
 #
 # Usage: LEZ_DIR=<logos-execution-zone checkout> scripts/smoke-test.sh [WORK_DIR]
 #
-# Needs Docker and cargo-risczero (the guest builds in Docker), python3 and curl, and in LEZ_DIR,
+# Needs Docker and cargo-risczero (the guest builds in Docker), the r0vm 3.1 server (rzup; the
+# sequencer and private sends prove with it), python3 and curl, and in LEZ_DIR,
 # checked out at the LEZ version spel links (the tag or rev in spel-cli/Cargo.toml), a standalone
 # sequencer and the wallet:
 #

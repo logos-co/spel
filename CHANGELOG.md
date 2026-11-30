@@ -1,11 +1,16 @@
-## Unreleased (private calls, on the LEZ v0.4.0-rc3 port)
+## Unreleased (private calls, on LEZ v0.4.0-rc6)
 
 ### 💥 Breaking Changes
 
-- **LEZ v0.4.0-rc3 and its actor model.** A program handles one message for one actor and is
+- **LEZ v0.4.0-rc6 and its actor model.** A program handles one message for one actor and is
   written against `lee_core` directly. The guest framework (`spel-framework`,
   `spel-framework-macros`, `#[lez_program]`) and instruction transactions are retired;
-  `spel-client-gen` is parked outside the workspace.
+  `spel-client-gen` is parked outside the workspace. Authority is per actor: a program checks
+  `input.is_authorized()`, which the scaffold and the payroll fixture use. A public account's
+  key rotates with every nonce.
+- **r0vm 3.1.** LEZ v0.4.0-rc6 links risc0-zkvm 3.1, so proving a private call (`send`,
+  `transfer`), and the LEZ sequencer, need the r0vm 3.1 server (`rzup install`); an older one is
+  refused.
 - **IDL version 2**, generated from a program's core crate: `messages` (the variant index is the
   Borsh tag), `state_types`, `events` and `types`, no accounts. `spel generate-idl [<CRATE_DIR>]`
   takes `--message`, `--state` (repeatable), `--events` and `--namespace`, else the program's
@@ -107,7 +112,7 @@
   Borsh `public_transaction::Message`, with a next key and signature per signer).
 - **`spel init <PROJECT>`** is back, for actor programs: it scaffolds a counter with a core
   crate, a handler crate with host tests, a risc0 guest (`lee_core::actor_entrypoint!`), a
-  `spel.toml` and a Makefile (`build`, `idl`, `deploy`, `test`). It pins LEZ `v0.4.0-rc3`
+  `spel.toml` and a Makefile (`build`, `idl`, `deploy`, `test`). It pins LEZ `v0.4.0-rc6`
   (`--lez-tag`/`--lez-rev`) and spel-attrs at the commit spel was built from
   (`--spel-tag`/`--spel-rev`/`--spel-path`, `--spel-git`). The guest uses risc0-zkvm 3.1 (every
   3.0 release is yanked) and resolves dependencies for its rustc 1.88.
