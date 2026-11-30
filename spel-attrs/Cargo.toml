@@ -1,6 +1,6 @@
 [package]
 name = "spel-attrs"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Inert markers that `spel generate-idl` reads from a program's core crate"
 
