@@ -697,7 +697,9 @@ impl ChainKeys {
     }
 
     fn verify(&self, message: &Message, zone: &[u8; 32], rows: &Rows) -> Result<(), String> {
-        verify(message, zone, rows, |account| self.stored.get(&account).copied())
+        verify(message, zone, rows, |account| {
+            self.stored.get(&account).copied()
+        })
     }
 }
 
@@ -893,7 +895,9 @@ pub async fn sign_command(
     }
     let path = path.unwrap_or_else(|| fail(SIGN_USAGE));
     let mut file = TxFile::load(&path).unwrap_or_else(|e| fail(e));
-    let zone = file_zone(wallet, &file).await.unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    let zone = file_zone(wallet, &file)
+        .await
+        .unwrap_or_else(|e| fail(format!("{path}: {e}")));
     let message = file.message().unwrap_or_else(|e| fail(e));
     let mut rows = file.rows(&message).unwrap_or_else(|e| fail(e));
     let chain = ChainKeys::read(wallet, &message)
@@ -1001,7 +1005,9 @@ pub async fn submit_command(args: &[String], wallet: &mut Wallet) {
         fail(SUBMIT_USAGE);
     }
     let file = TxFile::load(path).unwrap_or_else(|e| fail(e));
-    let zone = file_zone(wallet, &file).await.unwrap_or_else(|e| fail(format!("{path}: {e}")));
+    let zone = file_zone(wallet, &file)
+        .await
+        .unwrap_or_else(|e| fail(format!("{path}: {e}")));
     let tx = file.transaction().unwrap_or_else(|e| {
         fail(format!(
             "{path}: {e}; collect the rest with spel sign {path}"
