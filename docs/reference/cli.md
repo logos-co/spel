@@ -225,7 +225,9 @@ signatures; the last wallet to add a next key signs in the same step. Each step 
 An export whose wallet holds every signer is signed right away.
 
 A co-signer authorizes its actors like a `--signer`; only the signature comes later. The export
-fixes everything the signatures cover: each signer's nonce, the authorized actors, and the fee,
+fixes everything the signatures cover: the chain's zone (LEZ v0.4.1 binds every signature to it,
+so `sign` and `submit` refuse a file exported on another chain), each signer's nonce, the
+authorized actors, and the fee,
 measured as `send` measures it (simulated with every signer authorized, priced at the base fees
 the wallet's fee headroom could reach). The payer is `--fee-payer`, else the first signer; it
 signs too. A call that reverts in simulation isn't written (exit `2`). Only public calls export:
@@ -583,7 +585,7 @@ spel init <PROJECT> [--lez-tag <TAG> | --lez-rev <REV>] [--spel-tag <TAG> | --sp
 | option | meaning |
 | --- | --- |
 | `<PROJECT>` | the directory to create; its name (`my-counter`) gives the crate names (`my_counter_core`, …) |
-| `--lez-tag` / `--lez-rev` | the LEZ version the crates depend on; default: the tag this spel links (`v0.4.0-rc6`) |
+| `--lez-tag` / `--lez-rev` | the LEZ version the crates depend on; default: the tag this spel links (`v0.4.1`) |
 | `--spel-tag` / `--spel-rev` | the spel version of `spel-attrs`; default: the commit this spel was built from |
 | `--spel-git <URL>` | the spel repository; default: logos-co/spel |
 | `--spel-path <DIR>` | a local spel checkout instead of git |
