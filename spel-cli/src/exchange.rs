@@ -159,7 +159,7 @@ impl TxFile {
         hex_decode(&self.zone)
             .map_err(|e| format!("zone: {e}"))?
             .try_into()
-            .map_err(|_| "zone: not 32 bytes".to_owned())
+            .map_err(|bytes: Vec<u8>| format!("zone: {} bytes, not 32", bytes.len()))
     }
 
     /// The message the witnesses cover. Its bytes must be its canonical encoding, so what a
