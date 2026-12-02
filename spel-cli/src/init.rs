@@ -13,7 +13,7 @@ pub const USAGE: &str = "Usage: spel init <PROJECT> [--lez-tag <TAG> | --lez-rev
 
 /// The LEZ tag a scaffold pins unless `--lez-tag` or `--lez-rev` says otherwise: the one this
 /// spel links.
-pub const DEFAULT_LEZ_TAG: &str = "v0.4.0-rc6";
+pub const DEFAULT_LEZ_TAG: &str = "v0.4.1";
 
 const LEZ_GIT: &str = "https://github.com/logos-blockchain/logos-execution-zone.git";
 const SPEL_GIT: &str = "https://github.com/logos-co/spel.git";

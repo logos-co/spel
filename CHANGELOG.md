@@ -1,3 +1,14 @@
+## Unreleased
+
+### 💥 Breaking Changes
+
+- **LEZ v0.4.1.** Its public signatures are bound to the chain's zone (`getZoneId`), so a spel
+  linking v0.4.0-rc6 can't send to a v0.4.1 chain. All LEZ crates, and the tag `spel init`
+  writes, move to `v0.4.1`.
+- **`send --export` files are version 4**, with a `zone` field: the exporter's chain's zone, which
+  every signature covers. `sign` and `submit` refuse a file for another zone. Version 3 files
+  (rc6) are refused; export again.
+
 ## v0.8.0 (2026-11-30)
 
 ### 💥 Breaking Changes
