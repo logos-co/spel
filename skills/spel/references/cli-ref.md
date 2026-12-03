@@ -110,8 +110,8 @@ spel submit tx.json              # any wallet: 0 included, 2 reverted, 1 refused
 
 `sign` adds what its wallet can (next keys; signatures once every next key is in) and prints
 who's next; it refuses a stale file (a nonce moved), a signature that doesn't verify, and a
-wallet with nothing to add. The file is version 4 (it records the zone its signatures bind). The payer (`--fee-payer`, else the first
-signer) signs too. Public calls only (a private call
+wallet with nothing to add. The file is version 4 (it records the zone its signatures bind).
+The payer (`--fee-payer`, else the first signer) signs too. Public calls only (a private call
 is refused); refused in simulation exits `2`, nothing written. `sign` without a terminal needs
 `--yes` (else exit `1`); it decodes with the root program's spel.toml IDL, else `--idl`. A file
 goes stale when a signer's nonce moves.
