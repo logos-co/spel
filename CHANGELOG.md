@@ -7,7 +7,14 @@
   writes, move to `v0.4.1`.
 - **`send --export` files are version 4**, with a `zone` field: the exporter's chain's zone, which
   every signature covers. `sign` and `submit` refuse a file for another zone. Version 3 files
-  (rc6) are refused; export again.
+  (rc6) are refused by their version; export again.
+
+### 🐛 Fixes
+
+- **`spel deploy` and `spel upgrade` check LEZ v0.4.1's loader caps first**: at most 8
+  `PT_LOAD` segments and 4 MiB of loadable memory. `program_loader` only finds out when it creates
+  or rewrites the header, after every segment is written and paid for. Now a program over either
+  cap is refused before anything is sent.
 
 ## v0.8.0 (2026-11-30)
 

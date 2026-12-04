@@ -21,7 +21,10 @@ use std::process;
 use lee::program::Program;
 use lee::AccountId;
 use lee_core::program::{ProgramHeader, ProgramId};
-use program_loader_core::{MAX_PROGRAM_SEGMENTS, MAX_SEGMENT_DATA_LEN};
+use program_loader_core::{
+    loadable_memory, MAX_LOADABLE_MEMORY, MAX_LOAD_SEGMENTS, MAX_PROGRAM_SEGMENTS,
+    MAX_SEGMENT_DATA_LEN,
+};
 use wallet::program_facades::program_loader::ProgramLoader;
 use wallet::WalletCore;
 
@@ -48,6 +51,32 @@ fn segments_for(bytes: &[u8]) -> usize {
     }
 }
 
+/// Why `program_loader` would refuse to load `bytes`, if it would: since LEZ v0.4.1 it refuses a
+/// user ELF with more than `MAX_LOAD_SEGMENTS` `PT_LOAD` segments or more than
+/// `MAX_LOADABLE_MEMORY` bytes of loadable memory. It finds out only when it creates or rewrites
+/// the header, after every segment is written and paid for, so this is checked first.
+///
+/// A file that isn't a packaged binary isn't checked: the wallet refuses it before sending
+/// anything.
+fn load_refusal(bytes: &[u8]) -> Option<String> {
+    let binary = risc0_binfmt::ProgramBinary::decode(bytes).ok()?;
+    let Some((segments, memory)) = loadable_memory(binary.user_elf) else {
+        return Some("its program headers don't parse, so program_loader can't load it".into());
+    };
+    if segments > MAX_LOAD_SEGMENTS {
+        return Some(format!(
+            "it has {segments} PT_LOAD segments, over program_loader's cap of {MAX_LOAD_SEGMENTS}"
+        ));
+    }
+    (memory > MAX_LOADABLE_MEMORY).then(|| {
+        format!(
+            "it loads {memory} bytes of memory, over program_loader's cap of \
+             {MAX_LOADABLE_MEMORY} bytes ({} MiB)",
+            MAX_LOADABLE_MEMORY >> 20
+        )
+    })
+}
+
 /// Number of segment accounts `program_loader` needs for a binary of `len` bytes.
 pub fn segment_count(len: usize) -> usize {
     len.div_ceil(MAX_SEGMENT_DATA_LEN)
@@ -64,7 +93,7 @@ fn fail(message: impl std::fmt::Display) -> ! {
     process::exit(1);
 }
 
-/// Read `binary` and count its segments, refusing an empty file or one over the loader's cap.
+/// Read `binary` and count its segments, refusing an empty file or one over the loader's caps.
 fn read_binary(binary: &Path) -> (Vec<u8>, usize) {
     let bytes = std::fs::read(binary).unwrap_or_else(|e| {
         fail(format!(
@@ -85,6 +114,12 @@ fn read_binary(binary: &Path) -> (Vec<u8>, usize) {
             n_segments,
             MAX_SEGMENT_DATA_LEN,
             MAX_PROGRAM_SEGMENTS
+        ));
+    }
+    if let Some(refusal) = load_refusal(&bytes) {
+        fail(format!(
+            "'{}': {refusal}. Nothing was sent",
+            binary.display()
         ));
     }
     (bytes, n_segments)
@@ -438,6 +473,64 @@ mod tests {
         assert_eq!(segments_for(&packaged), 2);
         // Not a packaged binary: counted as is.
         assert_eq!(segments_for(&user_elf), 2);
+    }
+
+    /// An ELF32 whose program headers are `headers`: each a `p_type` and a `p_memsz`.
+    fn elf(headers: &[(u32, u32)]) -> Vec<u8> {
+        const HEADER: usize = 52;
+        const ENTRY: usize = 32;
+        let mut elf = vec![0u8; HEADER];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[28..32].copy_from_slice(&(HEADER as u32).to_le_bytes());
+        elf[42..44].copy_from_slice(&(ENTRY as u16).to_le_bytes());
+        elf[44..46].copy_from_slice(&(headers.len() as u16).to_le_bytes());
+        for (p_type, p_memsz) in headers {
+            let mut entry = [0u8; ENTRY];
+            entry[..4].copy_from_slice(&p_type.to_le_bytes());
+            entry[20..24].copy_from_slice(&p_memsz.to_le_bytes());
+            elf.extend_from_slice(&entry);
+        }
+        elf
+    }
+
+    fn packaged(user_elf: &[u8]) -> Vec<u8> {
+        risc0_binfmt::ProgramBinary::new(user_elf, &[2u8; 64]).encode()
+    }
+
+    const PT_LOAD: u32 = 1;
+
+    #[test]
+    fn a_program_within_the_loader_caps_is_not_refused() {
+        let memory = u32::try_from(MAX_LOADABLE_MEMORY).unwrap();
+        let mut headers = vec![(PT_LOAD, memory / 8); MAX_LOAD_SEGMENTS];
+        // Other program headers don't count.
+        headers.push((2, memory));
+        assert_eq!(load_refusal(&packaged(&elf(&headers))), None);
+        // A real program.
+        assert_eq!(load_refusal(::programs::fee().elf()), None);
+    }
+
+    #[test]
+    fn more_load_segments_than_the_loader_caps_are_refused() {
+        let headers = vec![(PT_LOAD, 1); MAX_LOAD_SEGMENTS + 1];
+        let refusal = load_refusal(&packaged(&elf(&headers))).unwrap();
+        assert!(refusal.contains("9 PT_LOAD segments"), "{refusal}");
+    }
+
+    #[test]
+    fn more_loadable_memory_than_the_loader_caps_is_refused() {
+        let memory = u32::try_from(MAX_LOADABLE_MEMORY).unwrap();
+        let headers = [(PT_LOAD, memory), (PT_LOAD, 1)];
+        let refusal = load_refusal(&packaged(&elf(&headers))).unwrap();
+        assert!(refusal.contains("4 MiB"), "{refusal}");
+    }
+
+    #[test]
+    fn a_user_elf_whose_headers_do_not_parse_is_refused() {
+        let refusal = load_refusal(&packaged(&[1u8; 10])).unwrap();
+        assert!(refusal.contains("don't parse"), "{refusal}");
+        // Not a packaged binary: the wallet refuses it, not this check.
+        assert_eq!(load_refusal(&[1u8; 10]), None);
     }
 
     const PROGRAM: AccountId = AccountId::new([7; 32]);
