@@ -674,6 +674,11 @@ address (the header account) on stdout; progress goes to stderr, so
 label), since the new accounts hold nothing.
 `--immutable` marks the program as one that can't be upgraded later.
 
+Before anything is sent, `deploy` (and `upgrade`) refuses a binary that `program_loader` can't
+load: one over 20 segments, or a user ELF with more than 8 `PT_LOAD` segments or more than 4 MiB
+of loadable memory (LEZ v0.4.1). The loader itself would only refuse it when it writes the
+header, after every segment is paid for.
+
 Once its transactions are included, `deploy` reads the header back: if it isn't there (the
 header transaction reverted) or doesn't hold the binary's ImageID and the asked-for mutability,
 `deploy` fails with exit `1` and records nothing.
