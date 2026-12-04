@@ -1,4 +1,4 @@
-## Unreleased
+## v0.8.1 (2026-12-04)
 
 ### 💥 Breaking Changes
 
