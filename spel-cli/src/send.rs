@@ -1243,7 +1243,12 @@ async fn send_export(
             fee.gas_limit
         );
     }
-    let file = crate::exchange::TxFile::new(&built.message, guardrail(prepared, flags, &names));
+    let zone = wallet
+        .zone()
+        .await
+        .unwrap_or_else(|e| fail(format!("reading the chain's zone: {e:?}")));
+    let file =
+        crate::exchange::TxFile::new(&built.message, &zone, guardrail(prepared, flags, &names));
     crate::exchange::export(wallet, file, path, &names)
         .await
         .unwrap_or_else(|e| fail(e));

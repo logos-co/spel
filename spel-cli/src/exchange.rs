@@ -10,7 +10,10 @@
 //! submit.
 //!
 //! The file is JSON:
-//! - `version`: 3 (2 was the single-key format of LEZ v0.4.0-rc3, 1 the instruction era);
+//! - `version`: 4 (3 had no zone: LEZ v0.4.0-rc6; 2 was the single-key format of LEZ
+//!   v0.4.0-rc3, 1 the instruction era);
+//! - `zone`: the zone the signatures are bound to (LEZ v0.4.1), hex: the exporter's chain's,
+//!   which `sign` and `submit` check against their own;
 //! - `summary`: what the exporter meant to send, rendered by it. `sign` shows it, but decodes
 //!   what the signatures cover from `message` itself;
 //! - `message`: the Borsh-encoded `public_transaction::Message`, hex. Its signers are its nonces'
@@ -48,7 +51,7 @@ use crate::hex::{hex_decode, hex_encode};
 use crate::send::{Names, Wallet, EXIT_NO_CHANGE};
 
 /// The file format this spel reads and writes.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 pub const SIGN_USAGE: &str = "Usage: spel sign <FILE> [--yes]";
 pub const SUBMIT_USAGE: &str = "Usage: spel submit <FILE>";
@@ -104,6 +107,10 @@ pub type Rows = BTreeMap<AccountId, Row>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxFile {
     pub version: u32,
+    /// The zone the signatures are bound to, hex. A file of an earlier version has none, so it
+    /// defaults: the version check refuses it, not a missing field.
+    #[serde(default)]
+    pub zone: String,
     pub summary: String,
     pub message: String,
     #[serde(default)]
@@ -111,11 +118,12 @@ pub struct TxFile {
 }
 
 impl TxFile {
-    /// A file for `message`, with no rows yet.
+    /// A file for `message` in `zone`, with no rows yet.
     #[must_use]
-    pub fn new(message: &Message, summary: String) -> Self {
+    pub fn new(message: &Message, zone: &[u8; 32], summary: String) -> Self {
         Self {
             version: VERSION,
+            zone: hex_encode(zone),
             summary,
             message: hex_encode(&message.to_bytes()),
             witnesses: Vec::new(),
@@ -143,6 +151,17 @@ impl TxFile {
         let mut text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         text.push('\n');
         fs::write(path, text).map_err(|e| format!("writing {path}: {e}"))
+    }
+
+    /// The zone the signatures are bound to.
+    ///
+    /// # Errors
+    /// If `zone` isn't 32 bytes of hex.
+    pub fn zone(&self) -> Result<[u8; 32], String> {
+        hex_decode(&self.zone)
+            .map_err(|e| format!("zone: {e}"))?
+            .try_into()
+            .map_err(|bytes: Vec<u8>| format!("zone: {} bytes, not 32", bytes.len()))
     }
 
     /// The message the witnesses cover. Its bytes must be its canonical encoding, so what a
@@ -286,6 +305,7 @@ pub fn add_next_key(rows: &mut Rows, signer: &Signer) {
 /// it rotates to.
 pub fn sign<'a>(
     message: &Message,
+    zone: &[u8; 32],
     rows: &mut Rows,
     signers: impl IntoIterator<Item = &'a Signer>,
 ) -> Result<(), String> {
@@ -295,7 +315,7 @@ pub fn sign<'a>(
             list(&without_next_key(message, rows))
         )
     })?;
-    let message_with_keys = message.message_with_keys(&keys);
+    let message_with_keys = message.message_with_keys(zone, &keys);
     for signer in signers {
         let account = signer.account_id();
         let row = rows
@@ -318,6 +338,7 @@ pub fn sign<'a>(
 /// On the first signature that doesn't verify.
 pub fn verify(
     message: &Message,
+    zone: &[u8; 32],
     rows: &Rows,
     stored: impl Fn(AccountId) -> Option<SigningKeyState>,
 ) -> Result<(), String> {
@@ -325,7 +346,7 @@ pub fn verify(
         // `TxFile::rows` refuses a signature before every next key is in.
         return Ok(());
     };
-    let message_with_keys = message.message_with_keys(&keys);
+    let message_with_keys = message.message_with_keys(zone, &keys);
     for (account, row) in rows {
         let Some(auth_data) = &row.auth_data else {
             continue;
@@ -510,7 +531,11 @@ pub async fn build(
         .values()
         .map(|nonce| Signer::new(&stand_in, *nonce, KeyType::Schnorr, KeyType::Schnorr))
         .collect();
-    let signed = PublicTransaction::new(message.clone(), WitnessSet::sign(&message, &stand_ins));
+    // The zone a signature binds doesn't change its size.
+    let signed = PublicTransaction::new(
+        message.clone(),
+        WitnessSet::sign(&message, &[0; 32], &stand_ins),
+    );
     let wire_bytes = borsh::to_vec(&LeeTransaction::Public(signed))
         .map_err(|e| failed(e.to_string()))?
         .len();
@@ -673,9 +698,32 @@ impl ChainKeys {
         (!moved.is_empty()).then(|| moved.join(", "))
     }
 
-    fn verify(&self, message: &Message, rows: &Rows) -> Result<(), String> {
-        verify(message, rows, |account| self.stored.get(&account).copied())
+    fn verify(&self, message: &Message, zone: &[u8; 32], rows: &Rows) -> Result<(), String> {
+        verify(message, zone, rows, |account| {
+            self.stored.get(&account).copied()
+        })
     }
+}
+
+/// The zone `file`'s signatures are bound to, which must be the zone of the chain `wallet` talks
+/// to: a signature bound to another zone doesn't verify there.
+///
+/// # Errors
+/// If the file's zone is malformed, the chain's can't be read, or they differ.
+pub async fn file_zone(wallet: &Wallet, file: &TxFile) -> Result<[u8; 32], String> {
+    let zone = file.zone()?;
+    let chain = wallet
+        .zone()
+        .await
+        .map_err(|e| format!("reading the chain's zone: {e:?}"))?;
+    if zone != chain {
+        return Err(format!(
+            "the file is for zone {}, but this wallet signs for zone {}: export it on this chain",
+            hex_encode(&zone),
+            hex_encode(&chain)
+        ));
+    }
+    Ok(zone)
 }
 
 /// This wallet's signers of `message`.
@@ -701,13 +749,14 @@ pub async fn export(
     names: &Names<'_>,
 ) -> Result<(), String> {
     let message = file.message()?;
+    let zone = file.zone()?;
     let held = held_signers(wallet, &message).await?;
     let mut rows = Rows::new();
     for signer in &held {
         add_next_key(&mut rows, signer);
     }
     if next_keys(&message, &rows).is_some() {
-        sign(&message, &mut rows, &held)?;
+        sign(&message, &zone, &mut rows, &held)?;
     }
     file.set_rows(&rows);
     file.save(path)?;
@@ -848,6 +897,9 @@ pub async fn sign_command(
     }
     let path = path.unwrap_or_else(|| fail(SIGN_USAGE));
     let mut file = TxFile::load(&path).unwrap_or_else(|e| fail(e));
+    let zone = file_zone(wallet, &file)
+        .await
+        .unwrap_or_else(|e| fail(format!("{path}: {e}")));
     let message = file.message().unwrap_or_else(|e| fail(e));
     let mut rows = file.rows(&message).unwrap_or_else(|e| fail(e));
     let chain = ChainKeys::read(wallet, &message)
@@ -860,7 +912,7 @@ pub async fn sign_command(
         ));
     }
     chain
-        .verify(&message, &rows)
+        .verify(&message, &zone, &rows)
         .unwrap_or_else(|e| fail(format!("{path}: {e}")));
 
     eprintln!("The exporter's summary (unchecked):");
@@ -939,7 +991,7 @@ pub async fn sign_command(
         add_next_key(&mut rows, signer);
     }
     if !signs.is_empty() {
-        sign(&message, &mut rows, signs).unwrap_or_else(|e| fail(e));
+        sign(&message, &zone, &mut rows, signs).unwrap_or_else(|e| fail(e));
     }
     file.set_rows(&rows);
     file.save(&path).unwrap_or_else(|e| fail(e));
@@ -955,6 +1007,9 @@ pub async fn submit_command(args: &[String], wallet: &mut Wallet) {
         fail(SUBMIT_USAGE);
     }
     let file = TxFile::load(path).unwrap_or_else(|e| fail(e));
+    let zone = file_zone(wallet, &file)
+        .await
+        .unwrap_or_else(|e| fail(format!("{path}: {e}")));
     let tx = file.transaction().unwrap_or_else(|e| {
         fail(format!(
             "{path}: {e}; collect the rest with spel sign {path}"
@@ -973,7 +1028,7 @@ pub async fn submit_command(args: &[String], wallet: &mut Wallet) {
     if chain.moved(message, &names).is_none() {
         let rows = file.rows(message).unwrap_or_else(|e| fail(e));
         chain
-            .verify(message, &rows)
+            .verify(message, &zone, &rows)
             .unwrap_or_else(|e| fail(format!("{path}: {e}")));
     }
     let tx = LeeTransaction::Public(tx);

@@ -39,7 +39,7 @@ rows_are() {
     python3 - "$1" "$2" <<'PY' || fail "unexpected rows in $1 (expected $2)"
 import json, sys
 tx = json.load(open(sys.argv[1]))
-assert tx["version"] == 3, tx["version"]
+assert tx["version"] == 4, tx["version"]
 rows = {w["account"]: bool(w.get("auth_data")) for w in tx["witnesses"]}
 sys.exit(not eval(sys.argv[2]))
 PY
