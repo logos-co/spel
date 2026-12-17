@@ -14,6 +14,8 @@ pub mod pda;
 #[cfg(feature = "idl-gen")]
 pub mod idl_gen;
 #[cfg(feature = "idl-gen")]
+mod imports;
+#[cfg(feature = "idl-gen")]
 pub mod source;
 
 #[cfg(feature = "idl-gen")]

@@ -1,40 +1,61 @@
 //! Reads a crate's source for IDL generation: every item, with the module it lives in.
 //!
-//! Follows `mod` declarations to their files and leaves out items a default build doesn't
-//! compile (`#[cfg(test)]`, `#[cfg(feature = "...")]`), so test-only types never reach an IDL.
+//! Follows `mod` declarations to their files and leaves out items the build doesn't compile
+//! (`#[cfg(test)]`, and `#[cfg(feature = "...")]` for a feature that is off), so test-only types
+//! never reach an IDL.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use syn::Attribute;
+use syn::punctuated::Punctuated;
+use syn::{Attribute, Token};
 
 /// An item and the path of the module it is declared in, relative to the crate root
-/// (`[]` for `lib.rs`, `["event"]` for `src/event.rs`).
+/// (`[]` for `lib.rs`, `["event"]` for `src/event.rs`). A `mod` item comes without its content.
 #[derive(Debug, Clone)]
 pub struct SourceItem {
     pub module: Vec<String>,
     pub item: syn::Item,
 }
 
-/// Every item of the crate rooted at `crate_dir` (`src/lib.rs`), or an error naming the file
-/// that could not be read or parsed.
+/// Every item of the crate in `crate_dir`, rooted at its `[lib] path` or `src/lib.rs`, or an
+/// error naming the file that could not be read or parsed. Every feature counts as off.
 ///
 /// # Errors
-/// If `src/lib.rs` is missing, or a reachable source file can't be read or parsed.
+/// If the library root is missing, or a reachable source file can't be read or parsed.
 pub fn crate_items(crate_dir: &Path) -> Result<Vec<SourceItem>, String> {
-    let lib_rs = crate_dir.join("src").join("lib.rs");
-    if !lib_rs.exists() {
-        return Err(format!("{} has no src/lib.rs", crate_dir.display()));
+    let declared = std::fs::read_to_string(crate_dir.join("Cargo.toml"))
+        .ok()
+        .and_then(|content| content.parse::<toml::Table>().ok())
+        .and_then(|manifest| Some(manifest.get("lib")?.get("path")?.as_str()?.to_owned()));
+    let relative = declared.unwrap_or_else(|| "src/lib.rs".to_owned());
+    let root = crate_dir.join(&relative);
+    if !root.exists() {
+        return Err(format!("{} has no {relative}", crate_dir.display()));
     }
+    crate_items_with(&root, None)
+}
+
+/// Every item of the crate whose root file is `root`. With `features`, the crate's enabled
+/// features decide its `#[cfg(feature = "...")]` items; without, every feature is off.
+///
+/// # Errors
+/// If a reachable source file can't be read or parsed.
+pub(crate) fn crate_items_with(
+    root: &Path,
+    features: Option<&HashSet<String>>,
+) -> Result<Vec<SourceItem>, String> {
     let mut out = Vec::new();
     let mut visited = HashSet::new();
-    collect_file(&lib_rs, &[], &mut out, &mut visited)?;
+    collect_file(root, &[], true, features, &mut out, &mut visited)?;
     Ok(out)
 }
 
 fn collect_file(
     path: &Path,
     module: &[String],
+    is_root: bool,
+    features: Option<&HashSet<String>>,
     out: &mut Vec<SourceItem>,
     visited: &mut HashSet<PathBuf>,
 ) -> Result<(), String> {
@@ -47,37 +68,68 @@ fn collect_file(
     let file =
         syn::parse_file(&content).map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
 
-    // Sub-module files for `lib.rs` / `mod.rs` live alongside the file; for `foo.rs` they
-    // live in a `foo/` directory next to it.
+    // rustc looks for submodules beside a crate root, `mod.rs` or `#[path]` file, else in `foo/`.
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let sub_base = if matches!(file_name, "lib.rs" | "mod.rs" | "main.rs") {
-        path.parent().map(Path::to_path_buf)
+    let dir = path.parent();
+    let sub_base = if is_root || matches!(file_name, "lib.rs" | "mod.rs" | "main.rs") {
+        dir.map(Path::to_path_buf)
     } else {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        path.parent().map(|p| p.join(stem))
+        dir.map(|p| p.join(stem))
     };
-    collect_items(&file.items, sub_base.as_deref(), module, out, visited)
+    let dirs = Dirs {
+        modules: sub_base.as_deref(),
+        attr: dir,
+    };
+    collect_items(&file.items, dirs, module, features, out, visited)
+}
+
+/// Where a file's out-of-line modules are looked for: by name, and through `#[path]`.
+#[derive(Clone, Copy)]
+struct Dirs<'a> {
+    modules: Option<&'a Path>,
+    attr: Option<&'a Path>,
 }
 
 fn collect_items(
     items: &[syn::Item],
-    base_dir: Option<&Path>,
+    dirs: Dirs<'_>,
     module: &[String],
+    features: Option<&HashSet<String>>,
     out: &mut Vec<SourceItem>,
     visited: &mut HashSet<PathBuf>,
 ) -> Result<(), String> {
     for item in items {
-        if is_cfg_excluded(item_attrs(item)) {
+        if is_cfg_excluded(item_attrs(item), features) {
             continue;
         }
         if let syn::Item::Mod(m) = item {
+            out.push(SourceItem {
+                module: module.to_vec(),
+                item: syn::Item::Mod(syn::ItemMod {
+                    attrs: m.attrs.clone(),
+                    vis: m.vis.clone(),
+                    unsafety: m.unsafety,
+                    mod_token: m.mod_token,
+                    ident: m.ident.clone(),
+                    content: None,
+                    semi: m.semi,
+                }),
+            });
             let mut inner_module = module.to_vec();
             inner_module.push(m.ident.to_string());
             if let Some((_, inner)) = &m.content {
-                let inner_base = base_dir.map(|d| d.join(m.ident.to_string()));
-                collect_items(inner, inner_base.as_deref(), &inner_module, out, visited)?;
-            } else if let Some(path) = base_dir.and_then(|dir| mod_file_path(m, dir)) {
-                collect_file(&path, &inner_module, out, visited)?;
+                let inner_base = match path_attr(m) {
+                    Some(path) => dirs.attr.map(|d| d.join(path)),
+                    None => dirs.modules.map(|d| d.join(m.ident.to_string())),
+                };
+                let inner_dirs = Dirs {
+                    modules: inner_base.as_deref(),
+                    attr: inner_base.as_deref(),
+                };
+                collect_items(inner, inner_dirs, &inner_module, features, out, visited)?;
+            } else if let Some((path, from_attr)) = mod_file_path(m, dirs) {
+                collect_file(&path, &inner_module, from_attr, features, out, visited)?;
             }
             continue;
         }
@@ -101,140 +153,149 @@ fn item_attrs(item: &syn::Item) -> &[Attribute] {
         syn::Item::Const(c) => &c.attrs,
         syn::Item::Mod(m) => &m.attrs,
         syn::Item::Use(u) => &u.attrs,
+        syn::Item::ExternCrate(e) => &e.attrs,
+        syn::Item::Union(u) => &u.attrs,
+        syn::Item::Macro(m) => &m.attrs,
+        syn::Item::TraitAlias(t) => &t.attrs,
+        syn::Item::ForeignMod(f) => &f.attrs,
         _ => &[],
     }
 }
 
-/// Resolve the on-disk path for an external `mod` declaration.
-///
-/// Resolution order:
-/// 1. `#[path = "..."]` attribute on the mod item — resolved relative to `base_dir`.
-/// 2. `<base_dir>/<mod_name>.rs`
-/// 3. `<base_dir>/<mod_name>/mod.rs`
-///
-/// Returns `None` if no candidate file exists.
-fn mod_file_path(m: &syn::ItemMod, base_dir: &Path) -> Option<PathBuf> {
-    // Check for explicit #[path = "..."] override first.
-    for attr in &m.attrs {
-        if attr.path().is_ident("path") {
-            if let Ok(syn::MetaNameValue {
-                value:
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(s),
-                        ..
-                    }),
-                ..
-            }) = attr.meta.require_name_value()
-            {
-                let p = base_dir.join(s.value());
-                if p.exists() {
-                    return Some(p);
-                }
-            }
+/// The file of an out-of-line `mod`, and whether a `#[path]` attribute named it.
+fn mod_file_path(m: &syn::ItemMod, dirs: Dirs<'_>) -> Option<(PathBuf, bool)> {
+    if let Some(p) = path_attr(m).and_then(|path| Some(dirs.attr?.join(path))) {
+        if p.exists() {
+            return Some((p, true));
         }
     }
 
-    // Standard two-candidate resolution.
+    let base_dir = dirs.modules?;
     let mod_name = m.ident.to_string();
     let flat = base_dir.join(format!("{mod_name}.rs"));
     if flat.exists() {
-        return Some(flat);
+        return Some((flat, false));
     }
     let nested = base_dir.join(&mod_name).join("mod.rs");
     if nested.exists() {
-        return Some(nested);
+        return Some((nested, false));
     }
     None
 }
 
-/// Return `true` if the item's attributes contain a `#[cfg(...)]` that would
-/// exclude it from a default (non-test, no-extra-features) build.
-///
-/// Handles:
-/// - `#[cfg(test)]` — always excluded (test-only).
-/// - `#[cfg(feature = "...")]` — excluded (unknown which features are enabled).
-/// - `#[cfg(any(test, ...))]` / `#[cfg(any(feature = "...", ...))]` — excluded
-///   only if *every* alternative references `test` or `feature`.
-/// - `#[cfg(all(...))]` — excluded if any condition references `test` or `feature`
-///   (outside `not(...)`).
-///
-/// Does **not** handle:
-/// - Target-triple cfgs (`target_os`, `windows`, etc.) — unresolvable at
-///   IDL-gen time without knowing the build target.
-///
-/// Note: `#[cfg(not(test))]` is handled correctly — the token scanner skips
-/// contents of `not(...)` groups, so production-only items are included.
-///
-/// Note: `#[cfg_attr(test, ...)]` is **not** treated as exclusion because it
-/// only conditionally applies attributes — it does not remove the item from
-/// compilation (e.g. `cfg_attr(test, derive(Debug))` is common and valid).
-fn is_cfg_excluded(attrs: &[Attribute]) -> bool {
-    for attr in attrs {
-        if !attr.path().is_ident("cfg") {
-            continue;
-        }
-        // Structural parse of the cfg expression.
-        if cfg_meta_excludes(&attr.meta) {
-            return true;
-        }
-    }
-    false
+/// The value of the `mod`'s `#[path = "..."]` attribute.
+fn path_attr(m: &syn::ItemMod) -> Option<String> {
+    m.attrs.iter().find_map(|attr| match &attr.meta {
+        syn::Meta::NameValue(syn::MetaNameValue {
+            path,
+            value:
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }),
+            ..
+        }) if path.is_ident("path") => Some(s.value()),
+        _ => None,
+    })
 }
 
-/// Check a `cfg(...)` attribute for exclusion triggers by scanning its token stream.
-/// Handles bare paths (`test`, `feature = "..."`) and `any(...)` wrappers.
-/// Uses exact identifier matching to avoid false positives (e.g. `target_feature`).
+/// Whether a `#[cfg]` leaves the item out. With the enabled `features` known, only a predicate
+/// that is surely false does. `#[cfg_attr]` never does: it only adds attributes.
+fn is_cfg_excluded(attrs: &[Attribute], features: Option<&HashSet<String>>) -> bool {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg"))
+        .any(|attr| match features {
+            Some(features) => attr
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|predicate| cfg_value(&predicate, features) == Some(false)),
+            None => cfg_meta_excludes(&attr.meta),
+        })
+}
+
+/// A cfg predicate's value in a non-test build with `features` on, `None` where the target
+/// decides.
+fn cfg_value(predicate: &syn::Meta, features: &HashSet<String>) -> Option<bool> {
+    match predicate {
+        syn::Meta::Path(path) => ["test", "doc", "doctest"]
+            .iter()
+            .any(|name| path.is_ident(name))
+            .then_some(false),
+        syn::Meta::NameValue(nv) if nv.path.is_ident("feature") => match &nv.value {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            }) => Some(features.contains(&s.value())),
+            _ => None,
+        },
+        syn::Meta::NameValue(_) => None,
+        syn::Meta::List(list) => {
+            let args = list
+                .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+                .ok()?;
+            let values: Vec<Option<bool>> =
+                args.iter().map(|arg| cfg_value(arg, features)).collect();
+            let all = |value: bool| values.iter().all(|v| *v == Some(value));
+            if list.path.is_ident("all") {
+                if values.contains(&Some(false)) {
+                    Some(false)
+                } else {
+                    all(true).then_some(true)
+                }
+            } else if list.path.is_ident("any") {
+                if values.contains(&Some(true)) {
+                    Some(true)
+                } else {
+                    all(false).then_some(false)
+                }
+            } else if list.path.is_ident("not") {
+                match values.as_slice() {
+                    [value] => value.map(|v| !v),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        },
+    }
+}
+
+/// The rule with every feature off: `test` or `feature` outside `not(...)` excludes, and an
+/// `any(...)` only when all its alternatives do. `target_feature` doesn't match.
 fn cfg_meta_excludes(meta: &syn::Meta) -> bool {
     match meta {
-        syn::Meta::Path(path) => {
-            // Bare path: `#[cfg(test)]` (unlikely at top level, but handle it)
-            path.is_ident("test") || path.is_ident("feature")
-        },
-        syn::Meta::NameValue(nv) => {
-            // Name-value: `#[cfg(feature = "...")]`
-            nv.path.is_ident("feature")
-        },
+        syn::Meta::Path(path) => path.is_ident("test") || path.is_ident("feature"),
+        syn::Meta::NameValue(nv) => nv.path.is_ident("feature"),
         syn::Meta::List(list) if list.path.is_ident("cfg") => {
-            // Scan the inner tokens of #[cfg(...)] for test/feature identifiers.
-            // This handles all cases: bare `test`, `feature = "x"`, and
-            // `any(test, feature = "x")` — because we recurse into nested groups.
             cfg_tokens_have_exclusion(&list.tokens, false)
         },
         _ => false,
     }
 }
 
-/// Recursively scan a token stream for `test` or `feature` identifiers.
-/// Skips tokens inside `not(...)` groups so `#[cfg(not(test))]` is not excluded.
-///
-/// When called from an `any(...)` context (in_any = true), returns true only if
-/// ALL alternatives contain exclusion triggers.  This prevents false exclusions
-/// like `#[cfg(any(not(test), feature = "x"))]` which should be included in
-/// default builds because the `not(test)` alternative satisfies it.
+/// Whether `tokens` exclude under that rule. Within `any(...)` (`in_any`) every alternative
+/// must, so `any(not(test), feature = "x")` stays in.
 fn cfg_tokens_have_exclusion(tokens: &proc_macro2::TokenStream, in_any: bool) -> bool {
     let mut iter = tokens.clone().into_iter().peekable();
-    let mut alternatives: Vec<bool> = Vec::new(); // for any() context
+    let mut alternatives: Vec<bool> = Vec::new();
 
     while let Some(token) = iter.next() {
         match token {
             proc_macro2::TokenTree::Ident(ident) if ident == "not" => {
-                // Skip the next group (parentheses) — `not(test)` should not exclude.
+                // `not(test)` marks production-only items, which stay.
                 if let Some(proc_macro2::TokenTree::Group(_)) = iter.peek() {
-                    iter.next(); // consume the group
+                    iter.next();
                 }
             },
             proc_macro2::TokenTree::Ident(ident) if ident == "any" => {
-                // Handle any(...) — check if ALL alternatives would exclude.
                 let next = iter.peek().cloned();
                 if let Some(proc_macro2::TokenTree::Group(group)) = next {
-                    iter.next(); // consume the group
+                    iter.next();
                     let mut all_exclude = true;
                     let mut alt_count = 0;
-                    // Split alternatives by comma at this level.
                     for alt_token in group.stream().clone() {
                         match alt_token {
                             proc_macro2::TokenTree::Group(alt_group) => {
-                                // Nested expression like any(not(test), feature = "x")
                                 alt_count += 1;
                                 if !cfg_tokens_have_exclusion(&alt_group.stream(), true) {
                                     all_exclude = false;
@@ -249,14 +310,14 @@ fn cfg_tokens_have_exclusion(tokens: &proc_macro2::TokenStream, in_any: bool) ->
                             _ => {},
                         }
                     }
-                    // If no alternatives found (parse issue), be conservative.
+                    // An `any` that can't be read is taken to exclude.
                     if alt_count == 0 {
                         return true;
                     }
                     if in_any {
                         alternatives.push(all_exclude);
                     } else if all_exclude {
-                        return true; // top-level: all alternatives exclude → exclude
+                        return true;
                     }
                 }
             },
@@ -270,7 +331,6 @@ fn cfg_tokens_have_exclusion(tokens: &proc_macro2::TokenStream, in_any: bool) ->
                 }
             },
             proc_macro2::TokenTree::Group(group) => {
-                // Recurse into groups (parentheses, braces, brackets).
                 let result = cfg_tokens_have_exclusion(&group.stream(), in_any);
                 if in_any {
                     alternatives.push(result);
@@ -282,13 +342,5 @@ fn cfg_tokens_have_exclusion(tokens: &proc_macro2::TokenStream, in_any: bool) ->
         }
     }
 
-    // In any() context: exclude only if ALL alternatives exclude.
-    if in_any && !alternatives.is_empty() {
-        alternatives.iter().all(|&b| b)
-    } else if in_any {
-        // No exclusion triggers found in any alternative → don't exclude.
-        false
-    } else {
-        false
-    }
+    in_any && !alternatives.is_empty() && alternatives.iter().all(|&b| b)
 }

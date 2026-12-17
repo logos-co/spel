@@ -72,7 +72,7 @@ spel generate-idl programs/token/core --message Message --state TokenState --eve
 ```
 
 No annotations are needed: the generator reads the named enum, state type and events module,
-plus every type they reference (following path dependencies), and takes doc comments as help
+plus every type they reference (following path dependencies and imports), and takes doc comments as help
 text. Instead of flags, the crate can [mark](reference/idl.md#markers) them, or spel.toml can
 name them; then `spel generate-idl` needs none. A name that doesn't exist fails the run, so a rename can't silently drop a type. The
 format is described in [reference/idl.md](reference/idl.md).
