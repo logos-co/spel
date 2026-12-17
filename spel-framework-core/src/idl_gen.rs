@@ -6,13 +6,15 @@
 //! an inert attribute from `spel-attrs`: `#[message]` on the enum, `#[state]` on the state
 //! types, `#[event]` on the trait the events implement. Everything else is read from plain Rust
 //! types: the enum's variant order gives the Borsh tags, doc comments become help, and every
-//! struct or enum those types reference is described, following path dependencies.
+//! struct or enum those types reference is described, from the crate, its path dependencies,
+//! or the dependency an import names.
 //!
 //! A name that doesn't exist is an error, so a rename breaks generation instead of silently
 //! dropping a type.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use syn::{Attribute, Fields, Item, Type};
 
@@ -20,12 +22,14 @@ use crate::idl::{
     event_selector, IdlEnumVariant, IdlEvent, IdlField, IdlMessage, IdlType, IdlTypeDef, SpelIdl,
     IDL_VERSION,
 };
+use crate::imports::{type_name, Definition, Imports, Scope};
 use crate::source::{crate_items, SourceItem};
 
 /// What to read from the crate.
 #[derive(Debug, Clone, Default)]
 pub struct GenOptions {
-    /// The core crate's directory (holding `Cargo.toml` and `src/lib.rs`).
+    /// The core crate's directory (holding `Cargo.toml`, the library at `[lib] path` or
+    /// `src/lib.rs`).
     pub crate_dir: PathBuf,
     /// The external message enum, e.g. `Message`. `None`: the enum the crate marks
     /// `#[message]`.
@@ -78,9 +82,19 @@ pub enum IdlGenError {
     #[error("two events are named `{name}`; their selectors would collide")]
     DuplicateEvent { name: String },
     #[error(
-        "type `{name}` (used by `{used_by}`) is not defined in the crate or its path dependencies"
+        "type `{name}` (used by `{used_by}`) is not defined in the crate or its path dependencies, \
+         and no import leads to its definition"
     )]
     UnknownType { name: String, used_by: String },
+    #[error(
+        "two types are named `{name}`: {first} and {second}. An IDL names a type by its last path \
+         segment, so rename one"
+    )]
+    SameName {
+        name: String,
+        first: String,
+        second: String,
+    },
     #[error("cannot describe `{ty}` (in `{used_by}`): {reason}")]
     Unsupported {
         ty: String,
@@ -98,20 +112,46 @@ pub fn generate_idl<F: FnMut(String)>(
     options: &GenOptions,
     mut on_warning: F,
 ) -> Result<SpelIdl, IdlGenError> {
+    let mut imports = Imports::new(options.crate_dir.join("Cargo.toml"));
+    let idl = generate(options, &mut imports, &mut on_warning);
+    for warning in imports.take_warnings() {
+        on_warning(warning);
+    }
+    idl
+}
+
+fn generate<F: FnMut(String)>(
+    options: &GenOptions,
+    imports: &mut Imports,
+    on_warning: &mut F,
+) -> Result<SpelIdl, IdlGenError> {
     let crate_dir = &options.crate_dir;
-    let own = crate_items(crate_dir).map_err(IdlGenError::Source)?;
+    let own = Rc::new(crate_items(crate_dir).map_err(IdlGenError::Source)?);
     let namespace = match &options.namespace {
         Some(namespace) => namespace.clone(),
         None => default_namespace(crate_dir).map_err(IdlGenError::Source)?,
     };
 
+    let own_dir = canonical(crate_dir);
     let mut index = TypeIndex::default();
-    index.add(&own);
-    let graph = crate::dep_walk::resolve_dep_graph(crate_dir, false, &mut on_warning);
+    index.add(&own_dir, &own);
+    imports.add_source(own_dir.clone(), Rc::clone(&own));
+    let mut local = HashSet::from([own_dir.clone()]);
+    let graph = crate::dep_walk::resolve_dep_graph(crate_dir, false, on_warning);
     for dir in &graph.transitive_dirs {
         match crate_items(dir) {
-            Ok(items) => index.add(&items),
-            Err(error) => on_warning(format!("skipping dependency {}: {error}", dir.display())),
+            Ok(items) => {
+                let dir = canonical(dir);
+                let items = Rc::new(items);
+                index.add(&dir, &items);
+                imports.add_source(dir.clone(), items);
+                local.insert(dir);
+            },
+            Err(error) => {
+                on_warning(format!("skipping dependency {}: {error}", dir.display()));
+                // Read once: an import reaching it must not warn again.
+                imports.add_source(canonical(dir), Rc::new(Vec::new()));
+            },
         }
     }
 
@@ -121,7 +161,7 @@ pub fn generate_idl<F: FnMut(String)>(
         name: name.to_owned(),
     };
 
-    let mut collector = Collector::new(&index);
+    let mut collector = Collector::new(&index, imports, &local);
 
     // A named message enum wins; without one, the crate's `#[message]` marker says.
     let marked_messages = marked(&own, "message");
@@ -143,8 +183,11 @@ pub fn generate_idl<F: FnMut(String)>(
             })
         },
     };
-    let message_enum = match index.own_definition(&message_name) {
-        Some(Item::Enum(e)) => e,
+    let (message_enum, message_scope) = match index.own_definition(&message_name) {
+        Some(Definition {
+            item: Item::Enum(e),
+            scope,
+        }) => (e, scope),
         Some(_) => {
             return Err(IdlGenError::MessageNotEnum {
                 name: message_name.clone(),
@@ -165,7 +208,7 @@ pub fn generate_idl<F: FnMut(String)>(
             name: variant.ident.to_string(),
             tag,
             docs: docs(&variant.attrs),
-            fields: collector.fields(&variant.fields, &used_by)?,
+            fields: collector.fields(&variant.fields, &used_by, message_scope)?,
         });
     }
 
@@ -193,10 +236,10 @@ pub fn generate_idl<F: FnMut(String)>(
         if state_types.contains(name) {
             continue;
         }
-        if index.own_definition(name).is_none() {
+        let Some(definition) = index.own_definition(name) else {
             return Err(not_found("type", name));
-        }
-        collector.queue(name, source);
+        };
+        collector.queue(definition.clone(), source)?;
         state_types.push(name.clone());
     }
 
@@ -211,7 +254,7 @@ pub fn generate_idl<F: FnMut(String)>(
                     module: module.clone(),
                 });
             }
-            let mut named: Vec<&str> = found.iter().map(|(_, s)| s.as_str()).collect();
+            let mut named: Vec<&str> = found.iter().map(|e| e.struct_name.as_str()).collect();
             named.sort_unstable();
             let marker_impls = trait_impls(&own, &event_traits);
             let mut markers: Vec<&str> = marker_impls
@@ -235,17 +278,19 @@ pub fn generate_idl<F: FnMut(String)>(
         "#[event]"
     };
     let mut events: Vec<IdlEvent> = Vec::new();
-    for (name, struct_name) in found {
-        if events.iter().any(|e| e.name == name) {
-            return Err(IdlGenError::DuplicateEvent { name });
+    for event in found {
+        if events.iter().any(|e| e.name == event.name) {
+            return Err(IdlGenError::DuplicateEvent { name: event.name });
         }
-        collector.queue(&struct_name, source);
+        let scope = Scope {
+            krate: own_dir.clone(),
+            module: event.module,
+        };
+        let type_ = collector.idl_type(&event.ty, source, 0, &scope, &Arguments::default())?;
         events.push(IdlEvent {
-            selector: event_selector(&namespace, &name),
-            name,
-            type_: IdlType::Defined {
-                defined: struct_name,
-            },
+            selector: event_selector(&namespace, &event.name),
+            name: event.name,
+            type_,
         });
     }
 
@@ -311,17 +356,27 @@ fn default_namespace(crate_dir: &Path) -> Result<String, String> {
     Ok(name.strip_suffix("_core").unwrap_or(name).to_owned())
 }
 
-/// `(event name, struct name)` for every `impl <Trait> for <Struct> { const NAME: &str = ".."; }`
-/// in the module at `path`, in source order. Trait impls without such a `NAME` are skipped.
-fn module_events(items: &[SourceItem], path: &[String]) -> Vec<(String, String)> {
+/// An event: its name, and the type its impl is for, with the module the impl is in.
+struct Event {
+    name: String,
+    struct_name: String,
+    ty: Type,
+    module: Vec<String>,
+}
+
+/// Every `impl <Trait> for <Struct> { const NAME: &str = ".."; }` in the module at `path`, in
+/// source order. Trait impls without such a `NAME` are skipped.
+fn module_events(items: &[SourceItem], path: &[String]) -> Vec<Event> {
     items
         .iter()
         .filter(|source| source.module == path)
         .filter_map(|source| match &source.item {
-            Item::Impl(imp) if imp.trait_.is_some() => {
-                let struct_name = last_ident(&imp.self_ty)?;
-                Some((event_name(imp)?, struct_name))
-            },
+            Item::Impl(imp) if imp.trait_.is_some() => Some(Event {
+                name: event_name(imp)?,
+                struct_name: last_ident(&imp.self_ty)?,
+                ty: (*imp.self_ty).clone(),
+                module: source.module.clone(),
+            }),
             _ => None,
         })
         .collect()
@@ -332,6 +387,8 @@ struct TraitImpl {
     trait_name: String,
     struct_name: String,
     name: Option<String>,
+    ty: Type,
+    module: Vec<String>,
 }
 
 /// Every `impl <Trait> for <Struct>` in the crate whose trait is one of `traits`, in
@@ -350,6 +407,8 @@ fn trait_impls(items: &[SourceItem], traits: &[String]) -> Vec<TraitImpl> {
                     trait_name,
                     struct_name: last_ident(&imp.self_ty)?,
                     name: event_name(imp),
+                    ty: (*imp.self_ty).clone(),
+                    module: source.module.clone(),
                 })
             },
             _ => None,
@@ -357,12 +416,9 @@ fn trait_impls(items: &[SourceItem], traits: &[String]) -> Vec<TraitImpl> {
         .collect()
 }
 
-/// `(event name, struct name)` for the impls of the `#[event]` traits. Each marked trait needs
-/// at least one impl, and each impl a literal `NAME`.
-fn marked_events(
-    items: &[SourceItem],
-    traits: &[String],
-) -> Result<Vec<(String, String)>, IdlGenError> {
+/// The impls of the `#[event]` traits. Each marked trait needs at least one impl, and each impl
+/// a literal `NAME`.
+fn marked_events(items: &[SourceItem], traits: &[String]) -> Result<Vec<Event>, IdlGenError> {
     let impls = trait_impls(items, traits);
     if let Some(unused) = traits
         .iter()
@@ -375,7 +431,12 @@ fn marked_events(
     impls
         .into_iter()
         .map(|i| match i.name {
-            Some(name) => Ok((name, i.struct_name)),
+            Some(name) => Ok(Event {
+                name,
+                struct_name: i.struct_name,
+                ty: i.ty,
+                module: i.module,
+            }),
             None => Err(IdlGenError::EventWithoutName {
                 trait_name: i.trait_name,
                 struct_name: i.struct_name,
@@ -433,81 +494,106 @@ fn docs(attrs: &[Attribute]) -> Option<String> {
 /// dependencies; within a crate the first definition wins.
 #[derive(Default)]
 struct TypeIndex {
-    items: HashMap<String, (Item, bool)>,
+    items: HashMap<String, (Definition, bool)>,
     own_done: bool,
 }
 
 impl TypeIndex {
-    fn add(&mut self, items: &[SourceItem]) {
+    fn add(&mut self, krate: &Path, items: &[SourceItem]) {
         let own = !self.own_done;
         self.own_done = true;
         for source in items {
-            let name = match &source.item {
-                Item::Struct(s) => s.ident.to_string(),
-                Item::Enum(e) => e.ident.to_string(),
-                Item::Type(t) => t.ident.to_string(),
-                _ => continue,
+            let Some(name) = type_name(&source.item) else {
+                continue;
             };
-            self.items
-                .entry(name)
-                .or_insert_with(|| (source.item.clone(), own));
+            self.items.entry(name).or_insert_with(|| {
+                let scope = Scope {
+                    krate: krate.to_path_buf(),
+                    module: source.module.clone(),
+                };
+                let item = source.item.clone();
+                (Definition { item, scope }, own)
+            });
         }
     }
 
-    fn get(&self, name: &str) -> Option<&Item> {
-        self.items.get(name).map(|(item, _)| item)
+    fn get(&self, name: &str) -> Option<&Definition> {
+        self.items.get(name).map(|(definition, _)| definition)
     }
 
-    fn own_definition(&self, name: &str) -> Option<&Item> {
+    fn own_definition(&self, name: &str) -> Option<&Definition> {
         self.items
             .get(name)
             .filter(|(_, own)| *own)
-            .map(|(item, _)| item)
+            .map(|(definition, _)| definition)
     }
+}
+
+fn canonical(dir: &Path) -> PathBuf {
+    dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
 }
 
 /// Walks the types the messages, state and events reference and describes each once.
 struct Collector<'a> {
     index: &'a TypeIndex,
-    pending: VecDeque<(String, String)>,
+    imports: &'a mut Imports,
+    /// The crate and its path dependencies, where a bare name is looked up in `index`.
+    local: &'a HashSet<PathBuf>,
+    pending: VecDeque<(Definition, String)>,
+    queued: HashMap<String, Definition>,
     done: BTreeMap<String, IdlTypeDef>,
+    /// The aliases being expanded, which their own targets must not find by name.
+    expanding: Vec<(Scope, String)>,
 }
 
 impl<'a> Collector<'a> {
-    fn new(index: &'a TypeIndex) -> Self {
+    fn new(index: &'a TypeIndex, imports: &'a mut Imports, local: &'a HashSet<PathBuf>) -> Self {
         Self {
             index,
+            imports,
+            local,
             pending: VecDeque::new(),
+            queued: HashMap::new(),
             done: BTreeMap::new(),
+            expanding: Vec::new(),
         }
     }
 
-    fn queue(&mut self, name: &str, used_by: &str) {
-        if !self.done.contains_key(name) {
-            self.pending
-                .push_back((name.to_owned(), used_by.to_owned()));
+    fn queue(&mut self, definition: Definition, used_by: &str) -> Result<(), IdlGenError> {
+        let name = definition.name();
+        if let Some(first) = self.queued.get(&name) {
+            if first.scope == definition.scope {
+                return Ok(());
+            }
+            return Err(IdlGenError::SameName {
+                name,
+                first: first.location(),
+                second: definition.location(),
+            });
         }
+        self.queued.insert(name, definition.clone());
+        self.pending.push_back((definition, used_by.to_owned()));
+        Ok(())
     }
 
     fn finish(mut self) -> Result<Vec<IdlTypeDef>, IdlGenError> {
-        while let Some((name, used_by)) = self.pending.pop_front() {
-            if self.done.contains_key(&name) {
-                continue;
-            }
-            let def = match self.index.get(&name).cloned() {
-                Some(Item::Struct(s)) => IdlTypeDef {
+        while let Some((definition, used_by)) = self.pending.pop_front() {
+            let name = definition.name();
+            let scope = &definition.scope;
+            let def = match &definition.item {
+                Item::Struct(s) => IdlTypeDef {
                     name: name.clone(),
                     kind: "struct".to_owned(),
-                    fields: self.fields(&s.fields, &name)?,
+                    fields: self.fields(&s.fields, &name, scope)?,
                     variants: vec![],
                 },
-                Some(Item::Enum(e)) => {
+                Item::Enum(e) => {
                     let mut variants = Vec::new();
                     for variant in &e.variants {
                         let used_by = format!("{name}::{}", variant.ident);
                         variants.push(IdlEnumVariant {
                             name: variant.ident.to_string(),
-                            fields: self.fields(&variant.fields, &used_by)?,
+                            fields: self.fields(&variant.fields, &used_by, scope)?,
                         });
                     }
                     IdlTypeDef {
@@ -518,14 +604,19 @@ impl<'a> Collector<'a> {
                     }
                 },
                 // Aliases are resolved where they are used and never need a definition.
-                Some(_) | None => return Err(IdlGenError::UnknownType { name, used_by }),
+                _ => return Err(IdlGenError::UnknownType { name, used_by }),
             };
             self.done.insert(name, def);
         }
         Ok(self.done.into_values().collect())
     }
 
-    fn fields(&mut self, fields: &Fields, used_by: &str) -> Result<Vec<IdlField>, IdlGenError> {
+    fn fields(
+        &mut self,
+        fields: &Fields,
+        used_by: &str,
+        scope: &Scope,
+    ) -> Result<Vec<IdlField>, IdlGenError> {
         let mut out = Vec::new();
         for (position, field) in fields.iter().enumerate() {
             let name = field
@@ -534,14 +625,35 @@ impl<'a> Collector<'a> {
                 .map_or_else(|| position.to_string(), ToString::to_string);
             out.push(IdlField {
                 name,
-                type_: self.idl_type(&field.ty, used_by, 0)?,
+                type_: self.idl_type(&field.ty, used_by, 0, scope, &Arguments::default())?,
                 docs: docs(&field.attrs),
             });
         }
         Ok(out)
     }
 
-    fn idl_type(&mut self, ty: &Type, used_by: &str, depth: u8) -> Result<IdlType, IdlGenError> {
+    /// Local crates keep the bare-name lookup so existing IDLs don't change.
+    fn lookup(&mut self, path: &syn::Path, name: &str, scope: &Scope) -> Option<Definition> {
+        if self.local.contains(&scope.krate) {
+            if let Some(definition) = self.index.get(name) {
+                let key = (definition.scope.clone(), definition.name());
+                if !self.expanding.contains(&key) {
+                    return Some(definition.clone());
+                }
+            }
+        }
+        self.imports.resolve(path, scope)
+    }
+
+    /// `arguments` binds the type parameters of the alias `ty` is the target of.
+    fn idl_type(
+        &mut self,
+        ty: &Type,
+        used_by: &str,
+        depth: u8,
+        scope: &Scope,
+        arguments: &Arguments,
+    ) -> Result<IdlType, IdlGenError> {
         let unsupported = |reason| IdlGenError::Unsupported {
             ty: quote_type(ty),
             used_by: used_by.to_owned(),
@@ -558,6 +670,14 @@ impl<'a> Collector<'a> {
                     .last()
                     .ok_or_else(|| unsupported("empty path"))?;
                 let ident = segment.ident.to_string();
+                let bare = path.qself.is_none()
+                    && path.path.leading_colon.is_none()
+                    && path.path.segments.len() == 1
+                    && segment.arguments.is_none();
+                if let Some(bound) = arguments.0.get(&ident).filter(|_| bare) {
+                    let (ty, scope, arguments) = bound.clone();
+                    return self.idl_type(&ty, used_by, depth + 1, &scope, &arguments);
+                }
                 let first_arg = || match &segment.arguments {
                     syn::PathArguments::AngleBracketed(args) => {
                         args.args.iter().find_map(|arg| match arg {
@@ -580,29 +700,57 @@ impl<'a> Collector<'a> {
                     "Vec" => {
                         let inner = first_arg().ok_or_else(|| unsupported("Vec without a type"))?;
                         Ok(IdlType::Vec {
-                            vec: Box::new(self.idl_type(&inner, used_by, depth)?),
+                            vec: Box::new(self.idl_type(&inner, used_by, depth, scope, arguments)?),
                         })
                     },
                     "Option" => {
                         let inner =
                             first_arg().ok_or_else(|| unsupported("Option without a type"))?;
                         Ok(IdlType::Option {
-                            option: Box::new(self.idl_type(&inner, used_by, depth)?),
+                            option: Box::new(
+                                self.idl_type(&inner, used_by, depth, scope, arguments)?,
+                            ),
                         })
                     },
                     "Box" => {
                         let inner = first_arg().ok_or_else(|| unsupported("Box without a type"))?;
-                        self.idl_type(&inner, used_by, depth)
+                        self.idl_type(&inner, used_by, depth, scope, arguments)
                     },
-                    _ => match self.index.get(&ident) {
-                        Some(Item::Type(alias)) => {
+                    _ => {
+                        let definition =
+                            self.lookup(&path.path, &ident, scope).ok_or_else(|| {
+                                IdlGenError::UnknownType {
+                                    name: ident.clone(),
+                                    used_by: used_by.to_owned(),
+                                }
+                            })?;
+                        if let Item::Type(alias) = &definition.item {
+                            let bound = alias_arguments(
+                                alias,
+                                segment,
+                                scope,
+                                arguments,
+                                &definition.scope,
+                            )
+                            .ok_or_else(|| {
+                                unsupported("a generic alias needs a type for each parameter")
+                            })?;
                             let target = (*alias.ty).clone();
-                            self.idl_type(&target, used_by, depth + 1)
-                        },
-                        _ => {
-                            self.queue(&ident, used_by);
-                            Ok(IdlType::Defined { defined: ident })
-                        },
+                            let key = (definition.scope.clone(), definition.name());
+                            self.expanding.push(key);
+                            let described = self.idl_type(
+                                &target,
+                                used_by,
+                                depth + 1,
+                                &definition.scope,
+                                &bound,
+                            );
+                            self.expanding.pop();
+                            return described;
+                        }
+                        let defined = definition.name();
+                        self.queue(definition, used_by)?;
+                        Ok(IdlType::Defined { defined })
                     },
                 }
             },
@@ -618,12 +766,56 @@ impl<'a> Collector<'a> {
                     _ => return Err(unsupported("array length must be a literal")),
                 };
                 Ok(IdlType::Array {
-                    array: (Box::new(self.idl_type(&array.elem, used_by, depth)?), len),
+                    array: (
+                        Box::new(self.idl_type(&array.elem, used_by, depth, scope, arguments)?),
+                        len,
+                    ),
                 })
             },
             _ => Err(unsupported("only paths and arrays are supported")),
         }
     }
+}
+
+/// A type an alias parameter is bound to, the scope it was written in and that scope's own
+/// bindings.
+#[derive(Clone, Default)]
+struct Arguments(Rc<HashMap<String, (Type, Scope, Arguments)>>);
+
+/// The alias's type parameters bound to the arguments `segment` gives it, or to their defaults.
+/// `None` when one has neither.
+fn alias_arguments(
+    alias: &syn::ItemType,
+    segment: &syn::PathSegment,
+    scope: &Scope,
+    arguments: &Arguments,
+    alias_scope: &Scope,
+) -> Option<Arguments> {
+    let mut given = match &segment.arguments {
+        syn::PathArguments::AngleBracketed(args) => args
+            .args
+            .iter()
+            .filter_map(|arg| match arg {
+                syn::GenericArgument::Type(ty) => Some(ty.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+    .into_iter();
+    let mut bound = HashMap::new();
+    for param in alias.generics.type_params() {
+        let entry = match given.next() {
+            Some(ty) => (ty, scope.clone(), arguments.clone()),
+            None => (
+                param.default.clone()?,
+                alias_scope.clone(),
+                Arguments(Rc::new(bound.clone())),
+            ),
+        };
+        bound.insert(param.ident.to_string(), entry);
+    }
+    Some(Arguments(Rc::new(bound)))
 }
 
 fn quote_type(ty: &Type) -> String {

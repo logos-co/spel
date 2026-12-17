@@ -152,7 +152,7 @@ pub fn resolve_dep_graph<F: FnMut(String)>(
     // One subprocess feeds both merges.
     let mut metadata_failure = None;
     if with_cargo_metadata {
-        match cargo_metadata_json(&manifest, on_warning) {
+        match cargo_metadata_json(&manifest, false, on_warning) {
             Some(meta) => {
                 for dir in find_dep_dirs_via_cargo_metadata(&meta, &manifest) {
                     let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
@@ -411,29 +411,19 @@ pub fn path_dep_dirs(manifest: &Path) -> Vec<PathBuf> {
 
 // ── Cargo metadata layer (git/registry deps) ─────────────────────────────
 
-/// Shared `cargo metadata --format-version 1` invocation. Parsed JSON, or
-/// `None` after warning when cargo is unavailable, fails, or emits
-/// unparseable output.
-///
-/// Runs `--offline`: this executes inside macro expansion, which must
-/// never hit the network. By the time rustc expands the consumer crate,
-/// cargo has already fetched its dependencies, so offline resolution
-/// succeeds; where it cannot, callers degrade to path-only results.
+/// `cargo metadata` as JSON, or `None` after warning. `--offline` keeps it off the network,
+/// and `locked` keeps it from writing `Cargo.lock`.
 fn cargo_metadata_json<F: FnMut(String)>(
     manifest: &Path,
+    locked: bool,
     on_warning: &mut F,
 ) -> Option<serde_json::Value> {
-    let output = match std::process::Command::new("cargo")
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--offline",
-            "--manifest-path",
-        ])
-        .arg(manifest)
-        .output()
-    {
+    let mut command = std::process::Command::new("cargo");
+    command.args(["metadata", "--format-version", "1", "--offline"]);
+    if locked {
+        command.arg("--locked");
+    }
+    let output = match command.arg("--manifest-path").arg(manifest).output() {
         Ok(o) => o,
         Err(e) => {
             on_warning(format!("could not run `cargo metadata`: {e}"));
@@ -642,6 +632,148 @@ fn is_normal_dep_edge(dep: &serde_json::Value) -> bool {
                 .any(|k| k.get("kind").is_some_and(|x| x.is_null()))
         })
         .unwrap_or(true)
+}
+
+// ── Crate graph (import resolution) ──────────────────────────────────────
+
+/// Every crate of a resolved graph by its directory: its library root, edition, enabled
+/// features and the names it imports its normal dependencies under.
+#[derive(Debug, Default)]
+pub(crate) struct CrateGraph {
+    crates: std::collections::HashMap<PathBuf, GraphCrate>,
+}
+
+#[derive(Debug)]
+struct GraphCrate {
+    root: Option<PathBuf>,
+    edition: String,
+    features: HashSet<String>,
+    deps: std::collections::HashMap<String, PathBuf>,
+}
+
+impl CrateGraph {
+    /// The library root file of the crate in `dir` (canonical).
+    pub(crate) fn root(&self, dir: &Path) -> Option<&Path> {
+        self.crates.get(dir)?.root.as_deref()
+    }
+
+    /// The directory of the crate that the crate in `dir` imports as `name`.
+    pub(crate) fn dependency(&self, dir: &Path, name: &str) -> Option<&Path> {
+        self.crates
+            .get(dir)
+            .and_then(|c| c.deps.get(name))
+            .map(PathBuf::as_path)
+    }
+
+    /// The features cargo enables for the crate in `dir`.
+    pub(crate) fn features(&self, dir: &Path) -> Option<&HashSet<String>> {
+        self.crates.get(dir).map(|c| &c.features)
+    }
+
+    /// The edition of the crate in `dir`.
+    pub(crate) fn edition(&self, dir: &Path) -> Option<&str> {
+        self.crates.get(dir).map(|c| c.edition.as_str())
+    }
+}
+
+/// The crate graph of the package whose manifest is `manifest`, or `None` after warning.
+pub(crate) fn crate_graph<F: FnMut(String)>(
+    manifest: &Path,
+    on_warning: &mut F,
+) -> Option<CrateGraph> {
+    cargo_metadata_json(manifest, true, on_warning).map(|meta| crate_graph_from(&meta))
+}
+
+fn crate_graph_from(meta: &serde_json::Value) -> CrateGraph {
+    let empty = Vec::new();
+    let strings = |value: Option<&serde_json::Value>| -> HashSet<String> {
+        value
+            .and_then(|v| v.as_array())
+            .unwrap_or(&empty)
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    let mut dir_by_id = std::collections::HashMap::new();
+    let mut crates = std::collections::HashMap::new();
+    for pkg in meta
+        .get("packages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty)
+    {
+        let id = pkg.get("id").and_then(|v| v.as_str());
+        let dir = pkg
+            .get("manifest_path")
+            .and_then(|v| v.as_str())
+            .and_then(|mp| Path::new(mp).parent());
+        let (Some(id), Some(dir)) = (id, dir) else {
+            continue;
+        };
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        dir_by_id.insert(id.to_owned(), dir.clone());
+        let edition = pkg
+            .get("edition")
+            .and_then(|v| v.as_str())
+            .unwrap_or("2021");
+        crates.insert(
+            dir,
+            GraphCrate {
+                root: lib_root(pkg),
+                edition: edition.to_owned(),
+                features: HashSet::new(),
+                deps: std::collections::HashMap::new(),
+            },
+        );
+    }
+    let nodes = meta
+        .get("resolve")
+        .and_then(|r| r.get("nodes"))
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty);
+    for node in nodes {
+        let Some(krate) = node
+            .get("id")
+            .and_then(|v| v.as_str())
+            .and_then(|id| dir_by_id.get(id))
+            .and_then(|dir| crates.get_mut(dir))
+        else {
+            continue;
+        };
+        krate.features = strings(node.get("features"));
+        for dep in node
+            .get("deps")
+            .and_then(|v| v.as_array())
+            .unwrap_or(&empty)
+        {
+            if !is_normal_dep_edge(dep) {
+                continue;
+            }
+            let name = dep.get("name").and_then(|v| v.as_str());
+            let dir = dep
+                .get("pkg")
+                .and_then(|v| v.as_str())
+                .and_then(|id| dir_by_id.get(id));
+            if let (Some(name), Some(dir)) = (name, dir) {
+                krate.deps.insert(name.to_owned(), dir.clone());
+            }
+        }
+    }
+    CrateGraph { crates }
+}
+
+/// The `src_path` of the package's library target, whatever its crate type.
+fn lib_root(pkg: &serde_json::Value) -> Option<PathBuf> {
+    pkg.get("targets")?.as_array()?.iter().find_map(|target| {
+        let is_lib = target.get("kind")?.as_array()?.iter().any(|kind| {
+            matches!(
+                kind.as_str(),
+                Some("lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro")
+            )
+        });
+        is_lib
+            .then(|| target.get("src_path")?.as_str().map(PathBuf::from))
+            .flatten()
+    })
 }
 
 #[cfg(test)]

@@ -149,12 +149,13 @@ fn bs58_of(bytes: [u8; 32]) -> String {
 
 // ── shapes ────────────────────────────────────────────────────────────────────
 
-/// A throwaway crate `shape_core` with the given `lib.rs` (and extra source files).
+/// A throwaway crate `shape_core` with the given `lib.rs` (and extra source files), its own
+/// workspace so cargo never looks above it.
 fn shape_crate(lib: &str, extra: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("Cargo.toml"),
-        "[package]\nname = \"shape_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "[package]\nname = \"shape_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
     )
     .unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -164,7 +165,27 @@ fn shape_crate(lib: &str, extra: &[(&str, &str)]) -> tempfile::TempDir {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     }
+    lock(dir.path());
     dir
+}
+
+/// Writes the `Cargo.lock` generation needs: it reads the crate graph `--locked`.
+fn lock(dir: &Path) {
+    let status = std::process::Command::new(env!("CARGO"))
+        .args([
+            "generate-lockfile",
+            "--offline",
+            "--quiet",
+            "--manifest-path",
+        ])
+        .arg(dir.join("Cargo.toml"))
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "cargo generate-lockfile in {}",
+        dir.display()
+    );
 }
 
 const SHAPES: &str = r#"
@@ -727,4 +748,1004 @@ fn token_messages_decode_through_the_idl() {
     assert!(err.contains("1 bytes remaining"), "{err}");
     let err = decode_message(&[99], &idl).unwrap_err();
     assert!(err.contains("no message with tag 99"), "{err}");
+}
+
+// ── types from dependencies the path walk can't see ───────────────────────────
+
+/// A throwaway workspace: `(path, content)` for each file, locked when it has a root manifest.
+fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, content) in files {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    if dir.path().join("Cargo.toml").exists() {
+        lock(dir.path());
+    }
+    dir
+}
+
+fn package(name: &str, dependencies: &str) -> String {
+    format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\n{dependencies}"
+    )
+}
+
+/// The manifest of a `program_core` that uses `dep` as `{ workspace = true }`.
+fn uses_dep() -> String {
+    package("program_core", "dep.workspace = true\n")
+}
+
+/// A workspace of `program_core` in `core/` and `dep` in `dep/`, with `dep`'s files given
+/// relative to `dep/`.
+fn with_dep(
+    dep_manifest: &str,
+    dep_files: &[(&str, &str)],
+    core_manifest: &str,
+    core: &str,
+) -> tempfile::TempDir {
+    let dep_files: Vec<(String, &str)> = dep_files
+        .iter()
+        .map(|(path, content)| (format!("dep/{path}"), *content))
+        .collect();
+    let mut files: Vec<(&str, &str)> = vec![
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"core\", \"dep\"]\nresolver = \"2\"\n\n\
+             [workspace.dependencies]\ndep = { path = \"dep\" }\n",
+        ),
+        ("dep/Cargo.toml", dep_manifest),
+        ("core/Cargo.toml", core_manifest),
+        ("core/src/lib.rs", core),
+    ];
+    files.extend(
+        dep_files
+            .iter()
+            .map(|(path, content)| (path.as_str(), *content)),
+    );
+    workspace(&files)
+}
+
+/// The IDL of `core/`, with `Config` as its state.
+fn config_idl(dir: &Path) -> SpelIdl {
+    generate(&options(&dir.join("core"), "Message", Some("Config"), None)).unwrap()
+}
+
+fn fields_of(idl: &SpelIdl, name: &str) -> Vec<String> {
+    idl.type_def(name)
+        .unwrap_or_else(|| panic!("no type {name}"))
+        .fields
+        .iter()
+        .map(|f| f.name.clone())
+        .collect()
+}
+
+/// `slot` defines the types in a private module, `facade` re-exports them, and `program_core`
+/// imports them from `facade`. Every dependency is `{ workspace = true }`, which has no `path`.
+fn layered(facade: &str, core: &str) -> tempfile::TempDir {
+    workspace(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"core\", \"facade\", \"slot\"]\nresolver = \"2\"\n\n\
+             [workspace.dependencies]\nfacade = { path = \"facade\" }\nslot = { path = \"slot\" }\n",
+        ),
+        ("slot/Cargo.toml", &package("slot", "")),
+        ("slot/src/lib.rs", "mod inner;\npub use inner::{Held, Holder, State};\n"),
+        (
+            "slot/src/inner.rs",
+            "pub type Amount = u128;\n\
+             pub struct Holder { pub account: u64, pub weight: Amount }\n\
+             pub enum Held { Nobody, One { holder: Holder } }\n\
+             pub struct State { pub from_slot: bool }\n",
+        ),
+        ("facade/Cargo.toml", &package("facade", "slot.workspace = true\n")),
+        ("facade/src/lib.rs", facade),
+        (
+            "core/Cargo.toml",
+            &package("program_core", "facade.workspace = true\nslot.workspace = true\n"),
+        ),
+        ("core/src/lib.rs", core),
+    ])
+}
+
+#[test]
+fn a_type_imported_through_re_exports_is_described() {
+    let dir = layered(
+        "pub use slot::Held;\n",
+        "use facade::Held;\n\
+         pub enum Message { Set(u64) }\n\
+         pub struct Config { pub admin: Held, pub again: facade::Held }\n",
+    );
+    let idl = generate(&options(
+        &dir.path().join("core"),
+        "Message",
+        Some("Config"),
+        None,
+    ))
+    .unwrap();
+    let types = serde_json::to_value(&idl.types).unwrap();
+    assert_eq!(
+        types,
+        json!([
+            { "name": "Config", "kind": "struct", "fields": [
+                { "name": "admin", "type": { "defined": "Held" } },
+                { "name": "again", "type": { "defined": "Held" } }
+            ] },
+            { "name": "Held", "kind": "enum", "variants": [
+                { "name": "Nobody" },
+                { "name": "One", "fields": [ { "name": "holder", "type": { "defined": "Holder" } } ] }
+            ] },
+            { "name": "Holder", "kind": "struct", "fields": [
+                { "name": "account", "type": "u64" },
+                { "name": "weight", "type": "u128" }
+            ] }
+        ]),
+        "a qualified path resolves too, and the slot's own names resolve in the slot"
+    );
+}
+
+#[test]
+fn an_explicit_import_picks_its_crates_type() {
+    let dir = layered(
+        "pub use slot::*;\npub struct State { pub from_facade: bool }\n",
+        "use slot::State;\n\
+         pub enum Message { Set(u64) }\n\
+         pub struct Config { pub state: State, pub held: facade::Held }\n",
+    );
+    let idl = generate(&options(
+        &dir.path().join("core"),
+        "Message",
+        Some("Config"),
+        None,
+    ))
+    .unwrap();
+    let state = idl.types.iter().find(|t| t.name == "State").unwrap();
+    assert_eq!(
+        state.fields[0].name, "from_slot",
+        "the imported State, not facade's"
+    );
+    assert!(
+        idl.types.iter().any(|t| t.name == "Held"),
+        "found through the glob"
+    );
+}
+
+#[test]
+fn two_types_of_one_name_fail() {
+    let dir = layered(
+        "pub use slot::Held;\n",
+        "use facade::Held;\n\
+         pub enum Message { Set(u64) }\n\
+         pub struct Holder { pub mine: bool }\n\
+         pub struct Config { pub own: Holder, pub admin: Held }\n",
+    );
+    let err = generate(&options(
+        &dir.path().join("core"),
+        "Message",
+        Some("Config"),
+        None,
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(err, IdlGenError::SameName { ref name, .. } if name == "Holder"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_glob_import_cycle_ends_in_an_unknown_type() {
+    let dir = shape_crate(
+        "mod a { pub use super::*; }\npub use a::*;\npub enum Message { Go { x: Missing } }\n",
+        &[],
+    );
+    let err = generate(&options(dir.path(), "Message", None, None)).unwrap_err();
+    assert!(
+        matches!(err, IdlGenError::UnknownType { ref name, .. } if name == "Missing"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_modules_own_type_shadows_its_glob_import() {
+    let dir = layered(
+        "pub use slot::*;\npub struct State { pub from_facade: bool }\n",
+        "use facade::State;\n\
+         pub enum Message { Set(u64) }\n\
+         pub struct Config { pub state: State }\n",
+    );
+    assert_eq!(fields_of(&config_idl(dir.path()), "State"), ["from_facade"]);
+}
+
+#[test]
+fn a_renamed_import_is_described_under_its_own_name() {
+    let dir = layered(
+        "pub use slot::Holder as Renamed;\n",
+        "use slot::Holder as Alias;\n\
+         pub type Slot = Alias;\n\
+         pub enum Message { Set(u64) }\n\
+         pub struct Config { pub a: facade::Renamed, pub b: Alias, pub c: Slot }\n",
+    );
+    let idl = config_idl(dir.path());
+    for field in &idl.type_def("Config").unwrap().fields {
+        assert_eq!(
+            field.type_,
+            IdlType::Defined {
+                defined: "Holder".into()
+            },
+            "{}",
+            field.name
+        );
+    }
+    assert_eq!(fields_of(&idl, "Holder"), ["account", "weight"]);
+}
+
+#[test]
+fn an_enum_glob_does_not_hide_the_enum_from_a_later_glob() {
+    // rustfmt sorts `use x::Kind::*;` before `use x::*;`.
+    let dir = layered(
+        "pub mod m {\n    use slot::Held::*;\n    use slot::*;\n    pub struct S { pub h: Held }\n}\n",
+        "use slot::Held::*;\n\
+         use slot::*;\n\
+         pub enum Message { Set(u64) }\n\
+         pub struct Config { pub h: Held, pub s: facade::m::S }\n",
+    );
+    let idl = config_idl(dir.path());
+    assert!(idl.type_def("Held").is_some());
+    assert_eq!(fields_of(&idl, "S"), ["h"]);
+}
+
+#[test]
+fn a_glob_brings_in_only_the_names_its_module_can_see() {
+    for facade in [
+        "use crate::a::Holder; pub fn f(_: Holder) {}",
+        "struct Holder { pub from_facade: u8 }",
+        "use crate::a::*; pub fn f(_: Holder) {}",
+    ] {
+        let lib = format!(
+            "mod a {{ pub struct Holder {{ pub from_a: u8 }} }}\n\
+             mod b {{ pub struct Holder {{ pub from_b: u8 }} }}\n\
+             mod facade {{ {facade} }}\n\
+             pub mod m {{\n    use crate::facade::*;\n    use crate::b::*;\n    \
+             pub struct Wrap {{ pub h: Holder }}\n}}\n"
+        );
+        let dir = with_dep(
+            &package("dep", ""),
+            &[("src/lib.rs", &lib)],
+            &uses_dep(),
+            "pub enum Message { Set(u64) }\npub struct Config { pub w: dep::m::Wrap }\n",
+        );
+        assert_eq!(
+            fields_of(&config_idl(dir.path()), "Holder"),
+            ["from_b"],
+            "{facade}"
+        );
+    }
+}
+
+#[test]
+fn a_dependencys_types_follow_its_enabled_features() {
+    let dir = with_dep(
+        &format!(
+            "{}\n[features]\ndefault = [\"wide\"]\nwide = []\nnarrow = []\n",
+            package("dep", "")
+        ),
+        &[(
+            "src/lib.rs",
+            "#[cfg(feature = \"wide\")]\npub struct Holder { pub wide: u128 }\n\
+             #[cfg(not(feature = \"wide\"))]\npub struct Holder { pub narrow: u8 }\n\
+             #[cfg(all(feature = \"wide\", not(feature = \"narrow\")))]\n\
+             pub struct OnlyWide { pub w: u128 }\n\
+             #[cfg(any(feature = \"narrow\", feature = \"other\"))]\n\
+             pub struct Picked { pub narrow: u8 }\n\
+             #[cfg(any(feature = \"wide\", feature = \"narrow\"))]\n\
+             pub struct Picked { pub wide: u8 }\n",
+        )],
+        &uses_dep(),
+        "pub enum Message { Set(u64) }\n\
+         pub struct Config { pub h: dep::Holder, pub w: dep::OnlyWide, pub p: dep::Picked }\n",
+    );
+    let idl = config_idl(dir.path());
+    assert_eq!(fields_of(&idl, "Holder"), ["wide"]);
+    assert_eq!(fields_of(&idl, "OnlyWide"), ["w"]);
+    assert_eq!(fields_of(&idl, "Picked"), ["wide"]);
+}
+
+#[test]
+fn path_attributes_resolve_the_way_rustc_does() {
+    let dir = shape_crate(
+        "mod a;\n#[path = \"impls/types.rs\"]\nmod types;\n\
+         pub enum Message { Set { h: a::Holder, t: types::Thing, d: a::inner::c::Deep } }\n",
+        &[
+            (
+                "a.rs",
+                "#[path = \"b_impl.rs\"]\nmod b;\npub use b::Holder;\n\
+                 pub mod inner {\n    #[path = \"x.rs\"]\n    pub mod c;\n}\n",
+            ),
+            ("b_impl.rs", "pub struct Holder { pub h: u8 }\n"),
+            ("impls/types.rs", "mod inner;\npub use inner::Thing;\n"),
+            ("impls/inner.rs", "pub struct Thing { pub t: u8 }\n"),
+            ("a/inner/x.rs", "pub struct Deep { pub d: u8 }\n"),
+        ],
+    );
+    let idl = generate(&options(dir.path(), "Message", None, None)).unwrap();
+    for name in ["Holder", "Thing", "Deep"] {
+        assert!(idl.type_def(name).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn a_generic_alias_takes_its_arguments_from_the_use_site() {
+    let dir = with_dep(
+        &package("dep", ""),
+        &[(
+            "src/lib.rs",
+            "pub type List<T> = Vec<T>;\npub type Defaulted<T = u16> = Option<T>;\n",
+        )],
+        &uses_dep(),
+        "pub struct Mine { pub m: u8 }\n\
+         pub enum Message { Set(u64) }\n\
+         pub struct Config { pub l: dep::List<Mine>, pub d: dep::Defaulted }\n",
+    );
+    let idl = config_idl(dir.path());
+    assert_eq!(
+        serde_json::to_value(&idl.type_def("Config").unwrap().fields).unwrap(),
+        json!([
+            { "name": "l", "type": { "vec": { "defined": "Mine" } } },
+            { "name": "d", "type": { "option": "u16" } }
+        ])
+    );
+
+    let dir = shape_crate(
+        "pub type List<T> = Vec<T>;\npub enum Message { Go { l: List } }\n",
+        &[],
+    );
+    let err = generate(&options(dir.path(), "Message", None, None)).unwrap_err();
+    assert!(matches!(err, IdlGenError::Unsupported { .. }), "{err}");
+}
+
+#[test]
+fn an_import_shadows_a_dependency_of_the_same_name() {
+    let dir = workspace(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"core\", \"dep\", \"dep2\"]\nresolver = \"2\"\n\n\
+             [workspace.dependencies]\ndep = { path = \"dep\" }\ndep2 = { path = \"dep2\" }\n",
+        ),
+        ("dep/Cargo.toml", &package("dep", "")),
+        ("dep/src/lib.rs", "pub struct Holder { pub from_dep: u8 }\n"),
+        ("dep2/Cargo.toml", &package("dep2", "")),
+        ("dep2/src/lib.rs", "pub struct Other;\n"),
+        (
+            "core/Cargo.toml",
+            &package(
+                "program_core",
+                "dep.workspace = true\ndep2.workspace = true\n",
+            ),
+        ),
+        (
+            "core/src/lib.rs",
+            "mod local { pub use dep::Holder; }\n\
+             mod shim { pub mod dep2 { pub use dep::Holder; } }\n\
+             pub mod m {\n    use crate::local as dep2;\n    pub struct Config { pub h: dep2::Holder }\n}\n\
+             pub mod n {\n    use crate::shim::*;\n    pub struct Again { pub h: dep2::Holder }\n}\n\
+             pub enum Message { Set { a: m::Config, b: n::Again } }\n",
+        ),
+    ]);
+    let idl = generate(&options(&dir.path().join("core"), "Message", None, None)).unwrap();
+    assert_eq!(fields_of(&idl, "Holder"), ["from_dep"]);
+}
+
+#[test]
+fn extern_crate_names_resolve() {
+    let dir = layered(
+        "extern crate self as facade_alias;\n\
+         extern crate slot as renamed;\n\
+         pub use renamed::Holder;\n\
+         pub struct Inner { pub x: u8 }\n\
+         pub struct Selfish { pub inner: facade_alias::Inner }\n\
+         pub mod deep { pub struct D { pub held: renamed::Held } }\n\
+         pub mod near { extern crate slot as nearby; pub struct N { pub state: nearby::State } }\n\
+         pub mod colon { pub struct C { pub h: ::renamed::Holder } }\n\
+         pub mod deep2 { pub struct E { pub i: facade_alias::Inner } }\n",
+        "pub enum Message { Set(u64) }\n\
+         pub struct Config {\n\
+             pub h: facade::Holder,\n\
+             pub s: facade::Selfish,\n\
+             pub d: facade::deep::D,\n\
+             pub n: facade::near::N,\n\
+             pub c: facade::colon::C,\n\
+             pub e: facade::deep2::E,\n\
+         }\n",
+    );
+    let idl = config_idl(dir.path());
+    for name in ["Holder", "Inner", "Held", "State"] {
+        assert!(idl.type_def(name).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn a_2015_crates_paths_start_at_its_root() {
+    let dir = with_dep(
+        &package("dep", "").replace("2021", "2015"),
+        &[(
+            "src/lib.rs",
+            "mod a {\n    use b::Thing;\n    use ::b::Third;\n    \
+             pub struct Holder { pub t: Thing, pub o: ::b::Other, pub r: Third }\n}\n\
+             mod b {\n    pub struct Thing { pub x: u8 }\n    pub struct Other { pub y: u8 }\n    \
+             pub struct Third { pub z: u8 }\n}\n\
+             pub use a::Holder;\n",
+        )],
+        &uses_dep(),
+        "pub enum Message { Set(u64) }\npub struct Config { pub h: dep::Holder }\n",
+    );
+    let idl = config_idl(dir.path());
+    assert_eq!(fields_of(&idl, "Thing"), ["x"]);
+    assert_eq!(fields_of(&idl, "Other"), ["y"]);
+    assert_eq!(fields_of(&idl, "Third"), ["z"]);
+}
+
+#[test]
+fn a_cdylib_core_crate_still_follows_its_imports() {
+    let dir = with_dep(
+        &package("dep", ""),
+        &[("src/lib.rs", "pub struct Holder { pub x: u8 }\n")],
+        &format!("{}\n[lib]\ncrate-type = [\"cdylib\"]\n", uses_dep()),
+        "pub enum Message { Set(u64) }\npub struct Config { pub h: dep::Holder }\n",
+    );
+    assert_eq!(fields_of(&config_idl(dir.path()), "Holder"), ["x"]);
+}
+
+#[test]
+fn a_dependencys_lib_path_is_read() {
+    let lib_path = |name: &str| format!("{}\n[lib]\npath = \"src/root.rs\"\n", package(name, ""));
+    let files = [
+        ("src/root.rs", "mod inner;\npub use inner::Holder;\n"),
+        ("src/inner.rs", "pub struct Holder { pub x: u8 }\n"),
+    ];
+    let dir = with_dep(
+        &lib_path("dep"),
+        &files,
+        &uses_dep(),
+        "pub enum Message { Set(u64) }\npub struct Config { pub h: dep::Holder }\n",
+    );
+    assert_eq!(
+        fields_of(&config_idl(dir.path()), "Holder"),
+        ["x"],
+        "through imports"
+    );
+
+    let dir = workspace(&[
+        ("dep/Cargo.toml", &lib_path("dep")),
+        ("dep/src/root.rs", files[0].1),
+        ("dep/src/inner.rs", files[1].1),
+        (
+            "core/Cargo.toml",
+            &format!(
+                "{}\n[workspace]\n",
+                package("program_core", "dep = { path = \"../dep\" }\n")
+            ),
+        ),
+        (
+            "core/src/lib.rs",
+            "pub enum Message { Set(u64) }\npub struct Config { pub h: dep::Holder }\n",
+        ),
+    ]);
+    assert_eq!(
+        fields_of(&config_idl(dir.path()), "Holder"),
+        ["x"],
+        "as a path dependency"
+    );
+}
+
+#[test]
+fn an_event_payload_from_a_dependency_is_described() {
+    let dir = layered(
+        "pub use slot::Holder;\n",
+        "pub enum Message { Set(u64) }\n\
+         #[event]\npub trait Ev { const NAME: &'static str; }\n\
+         impl Ev for facade::Holder { const NAME: &'static str = \"held\"; }\n",
+    );
+    let idl = generate(&options(&dir.path().join("core"), "Message", None, None)).unwrap();
+    assert_eq!(idl.events.len(), 1);
+    assert_eq!(
+        idl.events[0].type_,
+        IdlType::Defined {
+            defined: "Holder".into()
+        }
+    );
+    assert!(idl.type_def("Holder").is_some());
+
+    let dir = layered(
+        "pub use slot::Holder;\n",
+        "pub enum Message { Set(u64) }\n\
+         pub mod event {\n\
+             use facade::Holder;\n\
+             pub trait Ev { const NAME: &'static str; }\n\
+             impl Ev for Holder { const NAME: &'static str = \"held\"; }\n\
+         }\n",
+    );
+    let idl = generate(&options(
+        &dir.path().join("core"),
+        "Message",
+        None,
+        Some("event"),
+    ))
+    .unwrap();
+    assert_eq!(idl.events.len(), 1);
+    assert!(
+        idl.type_def("Holder").is_some(),
+        "resolved in the impl's module"
+    );
+}
+
+#[test]
+fn every_path_form_resolves_in_a_dependency() {
+    let dir = layered(
+        "pub mod outer {\n\
+             pub struct A { pub x: u8 }\n\
+             pub type Slot = inner::Local;\n\
+             pub mod inner {\n\
+                 pub struct Local { pub y: u8 }\n\
+                 pub struct Paths { pub a: super::A, pub b: crate::outer::A, pub c: ::slot::Holder, pub d: self::Local }\n\
+             }\n\
+         }\n\
+         mod hidden { pub mod nested { pub struct Deep { pub z: u8 } } }\n\
+         pub use hidden::nested::{self};\n",
+        "pub enum Message { Set(u64) }\n\
+         pub struct Config {\n\
+             pub p: facade::outer::inner::Paths,\n\
+             pub s: facade::outer::Slot,\n\
+             pub n: facade::nested::Deep,\n\
+         }\n",
+    );
+    let idl = config_idl(dir.path());
+    let names: Vec<&str> = idl.types.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["A", "Config", "Deep", "Holder", "Local", "Paths"]);
+}
+
+#[test]
+fn a_dev_dependency_is_not_followed() {
+    let dir = with_dep(
+        &package("dep", ""),
+        &[("src/lib.rs", "pub struct Holder { pub x: u8 }\n")],
+        &format!(
+            "{}\n[dev-dependencies]\ndep.workspace = true\n",
+            package("program_core", "")
+        ),
+        "pub enum Message { Set(u64) }\npub struct Config { pub h: dep::Holder }\n",
+    );
+    let err = generate(&options(
+        &dir.path().join("core"),
+        "Message",
+        Some("Config"),
+        None,
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(err, IdlGenError::UnknownType { ref name, .. } if name == "Holder"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_unreadable_crate_graph_warns_and_never_writes_the_lock() {
+    let dir = shape_crate("pub enum Message { Go { x: Missing } }\n", &[]);
+    std::fs::remove_file(dir.path().join("Cargo.lock")).unwrap();
+    let mut warnings = Vec::new();
+    let err = generate_idl(&options(dir.path(), "Message", None, None), |w| {
+        warnings.push(w);
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, IdlGenError::UnknownType { ref name, .. } if name == "Missing"),
+        "{err}"
+    );
+    assert!(
+        matches!(warnings.as_slice(), [w] if w.contains("cargo metadata")),
+        "{warnings:?}"
+    );
+    assert!(!dir.path().join("Cargo.lock").exists());
+}
+
+#[test]
+fn an_import_never_resolves_through_itself() {
+    let cases = [
+        (
+            "#[macro_export]\nmacro_rules! dep { () => {} }\npub struct Holder { pub x: u8 }\n",
+            "pub mod m { use dep::{dep, Holder}; pub struct W { pub h: Holder } }\n",
+            "x",
+        ),
+        (
+            "pub fn dep() {}\npub struct Holder { pub x: u8 }\n",
+            "pub mod m { use dep::dep; pub struct W { pub h: dep::Holder } }\n",
+            "x",
+        ),
+        (
+            "pub mod dep { pub struct Holder { pub y: u8 } }\npub struct Holder { pub x: u8 }\n",
+            "pub mod m { use dep::dep; pub struct W { pub h: dep::Holder } }\n",
+            "y",
+        ),
+    ];
+    for (dep, core, field) in cases {
+        let dir = with_dep(
+            &package("dep", ""),
+            &[("src/lib.rs", dep)],
+            &uses_dep(),
+            &format!("{core}pub enum Message {{ Set {{ w: m::W }} }}\n"),
+        );
+        let idl = generate(&options(&dir.path().join("core"), "Message", None, None)).unwrap();
+        assert_eq!(fields_of(&idl, "Holder"), [field], "{core}");
+    }
+}
+
+#[test]
+fn many_globs_in_one_module_resolve_quickly() {
+    let modules: String = (1..=10)
+        .map(|n| format!("pub mod m{n} {{}}\n"))
+        .collect::<String>()
+        .replace(
+            "pub mod m10 {}",
+            "pub mod m10 { pub struct Holder { pub x: u8 } }",
+        );
+    let globs: String = (1..=10).map(|n| format!("use dep::m{n}::*;\n")).collect();
+    let dir = with_dep(
+        &package("dep", ""),
+        &[(
+            "src/lib.rs",
+            &format!("{modules}pub mod inner {{ pub struct Chained {{ pub a: u64 }} }}\n"),
+        )],
+        &uses_dep(),
+        &format!(
+            "pub mod m {{\n{globs}pub struct W {{ pub h: Holder }}\n}}\n\
+             pub mod c {{ use dep::*; use inner::*; pub struct C {{ pub c: Chained }} }}\n\
+             pub enum Message {{ Set {{ w: m::W, c: c::C }} }}\n"
+        ),
+    );
+    let idl = generate(&options(&dir.path().join("core"), "Message", None, None)).unwrap();
+    assert_eq!(fields_of(&idl, "Holder"), ["x"]);
+    assert_eq!(
+        fields_of(&idl, "Chained"),
+        ["a"],
+        "a glob path through another glob"
+    );
+}
+
+#[test]
+fn a_glob_passes_on_only_what_every_module_on_the_way_can_see() {
+    let restricted = |vis: &str| {
+        format!(
+            "mod x {{ pub mod y {{ {vis} struct Holder {{ pub from_y: u8 }} }} }}\n\
+             mod b {{ pub struct Holder {{ pub from_b: u8 }} }}\n\
+             pub mod m {{ use crate::x::y::*; use crate::b::*; pub struct W {{ pub h: Holder }} }}\n"
+        )
+    };
+    let mut cases = vec![
+        (
+            "pub mod p {\n\
+                 pub mod b { pub(super) struct Holder { pub from_b: u8 } }\n\
+                 pub mod m { use crate::a::*; use crate::other::*; pub struct W { pub h: Holder } }\n\
+             }\n\
+             pub mod a { pub use crate::p::b::*; }\n\
+             pub mod other { pub struct Holder { pub from_other: u8 } }\n"
+                .to_owned(),
+            "dep::p::m::W",
+            "from_other",
+        ),
+        (
+            "pub mod x { pub struct Holder { pub from_x: u8 } }\n\
+             pub mod y { pub struct Holder { pub from_y: u8 } }\n\
+             pub mod z { pub struct Holder { pub from_z: u8 } }\n\
+             pub mod a { use crate::x::Holder; pub use crate::y::*; }\n\
+             pub mod m { use crate::a::*; use crate::z::*; pub struct W { pub h: Holder } }\n"
+                .to_owned(),
+            "dep::m::W",
+            "from_z",
+        ),
+        (
+            "mod x { pub mod y { pub(crate) struct Holder { pub from_y: u8 } } }\n\
+             pub mod m { use crate::x::y::*; pub struct W { pub h: Holder } }\n"
+                .to_owned(),
+            "dep::m::W",
+            "from_y",
+        ),
+    ];
+    for vis in ["pub(super)", "pub(in crate::x)", "pub(self)"] {
+        cases.push((restricted(vis), "dep::m::W", "from_b"));
+    }
+    for (lib, path, field) in &cases {
+        let dir = with_dep(
+            &package("dep", ""),
+            &[("src/lib.rs", lib)],
+            &uses_dep(),
+            &format!("pub enum Message {{ Set(u64) }}\npub struct Config {{ pub w: {path} }}\n"),
+        );
+        assert_eq!(
+            fields_of(&config_idl(dir.path()), "Holder"),
+            [*field],
+            "{lib}"
+        );
+    }
+}
+
+#[test]
+fn an_alias_named_like_its_target_finds_the_target() {
+    let dir = with_dep(
+        &package("dep", ""),
+        &[("src/lib.rs", "pub struct Holder { pub x: u8 }\n")],
+        &uses_dep(),
+        "pub type Holder = dep::Holder;\npub enum Message { Set { h: Holder } }\n",
+    );
+    let idl = generate(&options(&dir.path().join("core"), "Message", None, None)).unwrap();
+    assert_eq!(
+        fields_of(&idl, "Holder"),
+        ["x"],
+        "over a workspace dependency"
+    );
+
+    let dir = workspace(&[
+        (
+            "core/Cargo.toml",
+            &format!(
+                "{}\n[workspace]\n",
+                package("program_core", "dep = { path = \"../dep\" }\n")
+            ),
+        ),
+        (
+            "core/src/lib.rs",
+            "pub type Holder = dep::Holder;\npub enum Message { Set { h: Holder } }\n",
+        ),
+        (
+            "dep/Cargo.toml",
+            &package("dep", "dep2 = { path = \"../dep2\" }\n"),
+        ),
+        ("dep/src/lib.rs", "pub type Holder = dep2::Holder;\n"),
+        ("dep2/Cargo.toml", &package("dep2", "")),
+        ("dep2/src/lib.rs", "pub struct Holder { pub z: u8 }\n"),
+    ]);
+    lock(&dir.path().join("core"));
+    let idl = generate(&options(&dir.path().join("core"), "Message", None, None)).unwrap();
+    assert_eq!(
+        fields_of(&idl, "Holder"),
+        ["z"],
+        "through two path dependencies"
+    );
+}
+
+#[test]
+fn a_path_attribute_on_an_inline_module_names_its_directory() {
+    let dir = shape_crate(
+        "#[path = \"thread_files\"]\npub mod thread {\n    pub mod deep;\n    \
+         #[path = \"tls.rs\"]\n    pub mod local_data;\n}\npub mod foo;\n\
+         pub enum Message { Set { h: thread::deep::Holder, t: thread::local_data::Tls, \
+         l: foo::nm::leaf::Leaf } }\n",
+        &[
+            ("thread_files/deep.rs", "pub struct Holder { pub h: u8 }\n"),
+            ("thread_files/tls.rs", "pub struct Tls { pub t: u8 }\n"),
+            (
+                "foo.rs",
+                "#[path = \"nm_files\"]\npub mod nm { pub mod leaf; }\n",
+            ),
+            ("nm_files/leaf.rs", "pub struct Leaf { pub l: u8 }\n"),
+        ],
+    );
+    let idl = generate(&options(dir.path(), "Message", None, None)).unwrap();
+    for name in ["Holder", "Tls", "Leaf"] {
+        assert!(idl.type_def(name).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn a_cfg_on_an_extern_crate_counts() {
+    let dir = layered(
+        "#[cfg(test)]\nextern crate self as chosen;\n\
+         #[cfg(not(test))]\nextern crate slot as chosen;\n\
+         pub struct Holder { pub from_facade: u8 }\n\
+         pub mod pick { pub struct P { pub h: chosen::Holder } }\n",
+        "pub enum Message { Set(u64) }\npub struct Config { pub p: facade::pick::P }\n",
+    );
+    assert_eq!(
+        fields_of(&config_idl(dir.path()), "Holder"),
+        ["account", "weight"]
+    );
+}
+
+#[test]
+fn an_unreadable_path_dependency_warns_once() {
+    let dir = workspace(&[
+        (
+            "core/Cargo.toml",
+            &format!(
+                "{}\n[workspace]\n",
+                package("program_core", "bad = { path = \"../bad\" }\n")
+            ),
+        ),
+        (
+            "core/src/lib.rs",
+            "use bad::X;\npub enum Message { Set { x: X } }\n",
+        ),
+        ("bad/Cargo.toml", &package("bad", "")),
+        (
+            "bad/src/lib.rs",
+            "pub struct X { pub a: u8 }\nfn broken( {\n",
+        ),
+    ]);
+    lock(&dir.path().join("core"));
+    let mut warnings = Vec::new();
+    let err = generate_idl(
+        &options(&dir.path().join("core"), "Message", None, None),
+        |w| warnings.push(w),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, IdlGenError::UnknownType { ref name, .. } if name == "X"),
+        "{err}"
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+/// A `dep` whose root re-exports `k` modules that each import `Holder` from the root, then the
+/// module that defines it. `each` goes into every one of the `k` modules.
+fn modules_importing_holder(k: usize, import: &str, each: &str) -> String {
+    let mut lib: String = (1..=k)
+        .map(|i| {
+            format!("mod m{i} {{ {import} crate::Holder; {each} pub struct A{i} {{ pub h: Holder }} }}\n")
+        })
+        .collect();
+    lib.push_str("mod types { pub struct Holder { pub x: u8 } }\n");
+    lib.extend((1..=k).map(|i| format!("pub use m{i}::*;\n")));
+    lib.push_str("pub use types::*;\n");
+    lib
+}
+
+fn holder_through_modules(lib: &str) -> tempfile::TempDir {
+    with_dep(
+        &package("dep", ""),
+        &[("src/lib.rs", lib)],
+        &uses_dep(),
+        "pub enum Message { Set(u64) }\npub struct Config { pub h: dep::Holder, pub a: dep::A3 }\n",
+    )
+}
+
+#[test]
+fn a_name_many_modules_import_resolves_quickly() {
+    let cases = [
+        (12, "use", ""),
+        (12, "use", "pub use self::inner::*; mod inner {}"),
+        (12, "pub use", ""),
+        (5, "use", "pub use crate::types::*;"),
+    ];
+    for (k, import, each) in cases {
+        let dir = holder_through_modules(&modules_importing_holder(k, import, each));
+        let idl = config_idl(dir.path());
+        assert_eq!(fields_of(&idl, "Holder"), ["x"], "{import} {each}");
+        assert_eq!(fields_of(&idl, "A3"), ["h"], "{import} {each}");
+    }
+}
+
+#[test]
+fn an_import_being_followed_shadows_its_modules_globs() {
+    for import in ["use", "pub use"] {
+        let dir = with_dep(
+            &package("dep", ""),
+            &[(
+                "src/lib.rs",
+                &format!(
+                    "pub mod hub {{ pub use crate::s::*; pub use crate::real::*; }}\n\
+                     pub mod real {{ pub struct X {{ pub from_real: u8 }} }}\n\
+                     pub mod other {{ pub struct X {{ pub from_other: u8 }} }}\n\
+                     pub mod s {{ {import} crate::hub::X; pub use crate::other::*; \
+                     pub struct W {{ pub x: X }} }}\n"
+                ),
+            )],
+            &uses_dep(),
+            "pub enum Message { Set(u64) }\npub struct Config { pub w: dep::s::W }\n",
+        );
+        assert_eq!(
+            fields_of(&config_idl(dir.path()), "X"),
+            ["from_real"],
+            "{import}"
+        );
+    }
+}
+
+#[test]
+fn a_tangle_of_imports_stops_with_a_warning() {
+    let lib = modules_importing_holder(10, "use", "pub use crate::types::*;");
+    let dir = holder_through_modules(&lib);
+    let mut warnings = Vec::new();
+    let err = generate_idl(
+        &options(&dir.path().join("core"), "Message", Some("Config"), None),
+        |w| warnings.push(w),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, IdlGenError::UnknownType { ref name, .. } if name == "Holder"),
+        "{err}"
+    );
+    assert!(
+        matches!(warnings.as_slice(), [w] if w.contains("gave up following the imports of `dep::Holder`")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn an_import_waiting_on_another_shadows_its_modules_globs() {
+    let layout = |s_import: &str, t_glob: &str| {
+        format!(
+            "pub mod real {{ pub struct X {{ pub from_real: u8 }} }}\n\
+             pub mod other {{ pub struct X {{ pub from_other: u8 }} }}\n\
+             pub mod hub {{ pub use crate::s::*; pub use crate::t::*; pub use crate::real::*; }}\n\
+             pub mod hub2 {{ pub use crate::t::*; }}\n\
+             pub mod s {{ {s_import} crate::hub2::X; pub use crate::other::*; }}\n\
+             pub mod t {{ pub use crate::hub::X; {t_glob} pub struct W {{ pub x: X }} }}\n"
+        )
+    };
+    let cycle = "pub mod other { pub struct X { pub from_other: u8 } }\n\
+                 pub mod hub { pub use crate::s::X; }\n\
+                 pub mod s { pub use crate::hub::X; pub use crate::other::*; pub struct W { pub x: X } }\n"
+        .to_owned();
+    let cases = [
+        (layout("use", ""), "t", "from_real"),
+        (layout("use", "pub use crate::real::*;"), "t", "from_real"),
+        (
+            layout("pub use", "pub use crate::real::*;"),
+            "t",
+            "from_real",
+        ),
+        (cycle, "s", "from_other"),
+    ];
+    for (lib, module, field) in cases {
+        let dir = with_dep(
+            &package("dep", ""),
+            &[("src/lib.rs", &lib)],
+            &uses_dep(),
+            &format!(
+                "pub enum Message {{ Set(u64) }}\npub struct Config {{ pub w: dep::{module}::W }}\n"
+            ),
+        );
+        assert_eq!(fields_of(&config_idl(dir.path()), "X"), [field], "{lib}");
+    }
+}
+
+#[test]
+fn globs_that_meet_again_resolve_quickly() {
+    let mesh: String = (1..=8)
+        .map(|i| {
+            let others: String = (1..=8)
+                .filter(|&j| j != i)
+                .map(|j| format!("pub use crate::m{j}::*; "))
+                .collect();
+            format!("mod m{i} {{ use crate::types::Holder; {others}pub struct A{i} {{ pub h: Holder }} }}\npub use m{i}::*;\n")
+        })
+        .collect();
+    let layers: String = (1..=16)
+        .flat_map(|i| ["a", "b"].map(|s| (i, s)))
+        .map(|(i, s)| {
+            let next = if i == 16 {
+                String::new()
+            } else {
+                format!("pub use crate::l{0}a::*; pub use crate::l{0}b::*; ", i + 1)
+            };
+            format!("mod l{i}{s} {{ use crate::types::Holder; {next}pub struct F{s}{i} {{ pub h: Holder }} }}\n")
+        })
+        .collect::<String>()
+        + "pub use l1a::*;\npub use l1b::*;\n";
+    for modules in [mesh, layers] {
+        let dir = with_dep(
+            &package("dep", ""),
+            &[(
+                "src/lib.rs",
+                &format!("pub mod types {{ pub struct Holder {{ pub x: u8 }} }}\n{modules}pub use types::*;\n"),
+            )],
+            &uses_dep(),
+            "pub enum Message { Set(u64) }\npub struct Config { pub h: dep::Holder }\n",
+        );
+        assert_eq!(
+            fields_of(&config_idl(dir.path()), "Holder"),
+            ["x"],
+            "{modules}"
+        );
+    }
 }

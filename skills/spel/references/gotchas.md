@@ -148,8 +148,8 @@ regenerate from the core crate.
 
 ### Generation fails loudly on purpose
 
-A `--message`, `--state` or `--events` name that doesn't exist, or a referenced type outside
-the crate and its path dependencies, fails the run. Fix the name rather than dropping the flag.
+A `--message`, `--state` or `--events` name that doesn't exist, or a referenced type that
+neither the crate, its path dependencies nor its imports lead to, fails the run. Fix the name rather than dropping the flag.
 
 ## Private calls
 

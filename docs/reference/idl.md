@@ -145,7 +145,12 @@ what it would otherwise name. It reads:
   `NAME` names the event; the struct is its payload. With neither, the IDL has no events: the
   generator doesn't guess from `const NAME`.
 - **every type those reference**, across the crate's path dependencies (`Cargo.toml`
-  `path = …` entries, transitively). The crate's own definitions win over a dependency's.
+  `path = …` entries, transitively). There a name means its first definition, and the crate's own
+  definitions win over a dependency's. A type found in neither is followed through the crate's
+  imports into any dependency (git, registry or `workspace = true`) and through `pub use`
+  re-exports to the crate that defines it. That takes one `cargo metadata --offline --locked`
+  run, so the dependencies must be fetched (by a build or `cargo fetch`) and `Cargo.lock` must be
+  current. Generation never writes it.
 
 ### Markers
 
@@ -217,8 +222,9 @@ merge.
 
 Type rules: `String` → `string`, `AccountId` → `account_id`, `ProgramId` → `program_id`,
 `PdaSeed` → `[u8; 32]`; `Box<T>` is transparent; type aliases resolve to their target; array lengths must be integer
-literals. Items under `#[cfg(test)]` or `#[cfg(feature = "…")]` are skipped, so test-only
-types never reach an IDL.
+literals. In the crate and its path dependencies, items under `#[cfg(test)]` or
+`#[cfg(feature = "…")]` are skipped, so test-only types never reach an IDL. A dependency reached
+through an import is read with the features cargo enables for it across the workspace.
 
 It fails, naming the cause, when:
 
@@ -229,8 +235,10 @@ It fails, naming the cause, when:
 - the events module has no event impls, a marked event trait has no impls, or an impl of one
   has no string-literal `NAME`;
 - two events share a name (their selectors would collide);
-- a referenced type is defined neither in the crate nor in its path dependencies (the error
-  names the field that uses it);
+- a referenced type is defined neither in the crate nor in its path dependencies and no import
+  leads to its definition (the error names the field that uses it), or a type found through an
+  import shares its name with another type the IDL describes, which it can't tell apart;
+- following the imports of a type path takes too many steps (a warning names the path);
 - a type can't be described (tuples, references, non-literal array lengths).
 
 Output is deterministic: `types` is sorted by name and fields keep declaration order, so a

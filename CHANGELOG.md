@@ -1,3 +1,26 @@
+## Unreleased
+
+### 💥 Breaking Changes
+
+- **`spel-framework-core`'s IDL generator API.** `IdlGenError` has a new variant, `SameName`.
+  `source::crate_items` also returns each `mod` item, without its content, and reads the library
+  at `[lib] path` when the manifest sets one.
+
+### 🐛 Fixes
+
+- **`spel generate-idl` follows imports into any dependency.** A referenced type that isn't in
+  the crate or its path dependencies is found through the crate's `use` declarations and `pub use`
+  re-exports, in git, registry and `workspace = true` dependencies too, and read with the features
+  cargo enables for it. This takes one `cargo metadata --offline --locked` run, so the
+  dependencies must be fetched and `Cargo.lock` current. Two different types that reach the IDL
+  under one name, one of them through an import, now fail generation instead of one silently
+  replacing the other. Within the crate and its path dependencies a name still means its first
+  definition. A path whose imports take too many steps to follow fails with a warning that names
+  it.
+- **`spel generate-idl` reads modules the way rustc does**: `#[path]` relative to the declaring
+  file, `#[path]` on an inline module, the child modules of a `#[path]` file beside it, and a
+  crate's `[lib] path` root.
+
 ## v0.8.1 (2026-12-04)
 
 ### 💥 Breaking Changes
